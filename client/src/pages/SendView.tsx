@@ -5,6 +5,7 @@ import {
   CloudUpload,
   Copy,
   File as FileIcon,
+  KeyRound,
   Laptop,
   Radio,
   ShieldCheck,
@@ -12,13 +13,22 @@ import {
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { consumePendingSharedFiles } from '../lib/capabilities';
 import { abortCloudUpload, uploadFileToCloud } from '../lib/cloudFallback';
-import { exportKeyToBase64Url, generateEncryptionKey } from '../lib/crypto';
+import {
+  derivePassphraseKey,
+  encryptManifest,
+  exportKeyToBase64Url,
+  generateEncryptionKey,
+  generatePassphraseSalt,
+} from '../lib/crypto';
 import { formatBytes, formatEta, formatSpeed, shortHash } from '../lib/format';
+import { computeFileSha256, shortSha256 } from '../lib/sha256';
 import {
   MAX_CLOUD_BYTES,
   createTransferRecord,
   isSupabaseConfigured,
+  type RetentionMode,
 } from '../lib/supabase';
 import { acquireWakeLock } from '../lib/wakeLock';
 import {
@@ -46,9 +56,17 @@ export function SendView({ onNavigate }: SendViewProps) {
 
   const [isDragging, setIsDragging] = useState(false);
   const [isBundling, setIsBundling] = useState(false);
+  const [isPreparingLink, setIsPreparingLink] = useState(false);
+
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [manifestFiles, setManifestFiles] = useState<{ name: string; size: number }[]>([]);
+  const [retentionMode, setRetentionMode] = useState<RetentionMode>('burn_after_download');
+  const [showPassphraseInput, setShowPassphraseInput] = useState(false);
+  const [passphrase, setPassphrase] = useState('');
+
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [keyFingerprint, setKeyFingerprint] = useState<string>('');
+  const [fileSha256, setFileSha256] = useState<string | null>(null);
   const [transferId, setTransferId] = useState<string | null>(null);
   const [senderSecret, setSenderSecret] = useState<string | null>(null);
   const [encryptionKey, setEncryptionKey] = useState<CryptoKey | null>(null);
@@ -155,8 +173,12 @@ export function SendView({ onNavigate }: SendViewProps) {
       setTransferId(null);
       setSenderSecret(null);
       setEncryptionKey(null);
+      setFileSha256(null);
       setInitError(null);
       setCopied(false);
+      setRetentionMode('burn_after_download');
+      setShowPassphraseInput(false);
+      setPassphrase('');
       setP2pStatus('waiting');
       setP2pConnectionType(null);
       setP2pDetail(undefined);
@@ -165,13 +187,8 @@ export function SendView({ onNavigate }: SendViewProps) {
       setCloudProgress(null);
       setCloudError(null);
 
-      if (!isSupabaseConfigured) {
-        setSelectedFile(files[0]);
-        setInitError(
-          'Missing Supabase configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.'
-        );
-        return;
-      }
+      const rawManifest = files.map((f) => ({ name: f.name, size: f.size }));
+      setManifestFiles(rawManifest);
 
       let preparedFile: File;
       try {
@@ -190,75 +207,164 @@ export function SendView({ onNavigate }: SendViewProps) {
 
       setSelectedFile(preparedFile);
 
-      try {
-        const key = await generateEncryptionKey();
-        const keyBase64Url = await exportKeyToBase64Url(key);
-        const { transferId: id, senderSecret: secret } = await createTransferRecord({
-          fileName: preparedFile.name,
-          fileSize: preparedFile.size,
-          mimeType: preparedFile.type,
-        });
-
-        const url = `${window.location.origin}/d/${id}#k=${keyBase64Url}`;
-
-        setEncryptionKey(key);
-        setKeyFingerprint(shortHash(keyBase64Url, 6, 4));
-        setTransferId(id);
-        setSenderSecret(secret);
-        setShareUrl(url);
-
-        const session = createP2PSenderSession({
-          transferId: id,
-          file: preparedFile,
-          encryptionKey: key,
-          onStatusChange: (status, detail) => {
-            setP2pStatus(status);
-            setP2pDetail(detail);
-            if (status === 'transferring') {
-              void acquireWakeLock().then((release) => {
-                wakeLockReleaseRef.current = release;
-              });
-            } else if (status === 'completed' || status === 'error') {
-              void releaseWakeLock();
-            }
-          },
-          onConnectionTypeChange: (type) => {
-            setP2pConnectionType(type);
-          },
-          onProgress: (progress) => {
-            setP2pProgress(progress);
-          },
-          onComplete: () => {
-            void releaseWakeLock();
-            if (cloudStateRef.current === 'uploading') {
-              cloudAbortRef.current?.abort();
-              updateCloudState('aborted');
-              void abortCloudUpload({ transferId: id, senderSecret: secret }).catch(() => {});
-            }
-          },
-          onCloudFallbackRequested: () => {
-            if (
-              preparedFile.size <= MAX_CLOUD_BYTES &&
-              cloudStateRef.current === 'idle'
-            ) {
-              setP2pDetail('Direct P2P blocked — automatically uploading to Cloud Fallback...');
-              void startCloudUpload({
-                file: preparedFile,
-                transferId: id,
-                senderSecret: secret,
-                encryptionKey: key,
-              });
-            }
-          },
-        });
-
-        p2pSessionRef.current = session;
-      } catch (err) {
-        setInitError(err instanceof Error ? err.message : 'Failed to initialize transfer.');
+      if (!isSupabaseConfigured) {
+        setInitError(
+          'Missing Supabase configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.'
+        );
       }
     },
-    [releaseWakeLock, startCloudUpload, teardownSession]
+    [teardownSession]
   );
+
+  const handleCreateLink = async () => {
+    if (!selectedFile || !isSupabaseConfigured) return;
+
+    setIsPreparingLink(true);
+    setInitError(null);
+
+    try {
+      const sha256 = await computeFileSha256(selectedFile);
+      setFileSha256(sha256);
+
+      const baseKey = await generateEncryptionKey();
+      const keyBase64Url = await exportKeyToBase64Url(baseKey);
+
+      const trimmedPass = passphrase.trim();
+      let finalKey: CryptoKey = baseKey;
+      let salt: string | null = null;
+
+      if (trimmedPass.length > 0) {
+        salt = generatePassphraseSalt();
+        finalKey = await derivePassphraseKey(keyBase64Url, trimmedPass, salt);
+      }
+
+      const encryptedManifest = await encryptManifest(finalKey, {
+        files: manifestFiles.length > 0 ? manifestFiles : [{ name: selectedFile.name, size: selectedFile.size }],
+        sha256,
+      });
+
+      const { transferId: id, senderSecret: secret } = await createTransferRecord({
+        fileName: selectedFile.name,
+        fileSize: selectedFile.size,
+        mimeType: selectedFile.type,
+        fileHash: sha256,
+        retentionMode,
+        passphraseSalt: salt,
+        encryptedManifest,
+      });
+
+      const url = `${window.location.origin}/d/${id}#k=${keyBase64Url}`;
+
+      setEncryptionKey(finalKey);
+      setKeyFingerprint(shortHash(keyBase64Url, 6, 4));
+      setTransferId(id);
+      setSenderSecret(secret);
+      setShareUrl(url);
+
+      const session = createP2PSenderSession({
+        transferId: id,
+        file: selectedFile,
+        encryptionKey: finalKey,
+        onStatusChange: (status, detail) => {
+          setP2pStatus(status);
+          setP2pDetail(detail);
+          if (status === 'transferring') {
+            void acquireWakeLock().then((release) => {
+              wakeLockReleaseRef.current = release;
+            });
+          } else if (status === 'completed' || status === 'error') {
+            void releaseWakeLock();
+          }
+        },
+        onConnectionTypeChange: (type) => {
+          setP2pConnectionType(type);
+        },
+        onProgress: (progress) => {
+          setP2pProgress(progress);
+        },
+        onComplete: () => {
+          void releaseWakeLock();
+          if (cloudStateRef.current === 'uploading') {
+            cloudAbortRef.current?.abort();
+            updateCloudState('aborted');
+            void abortCloudUpload({ transferId: id, senderSecret: secret }).catch(() => {});
+          }
+        },
+        onCloudFallbackRequested: () => {
+          if (
+            selectedFile.size <= MAX_CLOUD_BYTES &&
+            cloudStateRef.current === 'idle'
+          ) {
+            setP2pDetail('Direct P2P blocked — automatically uploading to Cloud Fallback...');
+            void startCloudUpload({
+              file: selectedFile,
+              transferId: id,
+              senderSecret: secret,
+              encryptionKey: finalKey,
+            });
+          }
+        },
+      });
+
+      p2pSessionRef.current = session;
+    } catch (err) {
+      setInitError(err instanceof Error ? err.message : 'Failed to initialize transfer.');
+    } finally {
+      setIsPreparingLink(false);
+    }
+  };
+
+  // Web Share Target support (?shared=1)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('shared') === '1') {
+      window.history.replaceState({}, '', '/');
+      void consumePendingSharedFiles().then((files) => {
+        if (files.length > 0) {
+          void handleFilesSelect(files);
+        }
+      });
+    }
+  }, [handleFilesSelect]);
+
+  // Global Paste-to-Send (Ctrl+V / Cmd+V) when not typing in an input
+  useEffect(() => {
+    if (selectedFile) return;
+
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const files: File[] = [];
+      if (e.clipboardData?.files?.length) {
+        for (const f of Array.from(e.clipboardData.files)) {
+          files.push(f);
+        }
+      } else if (e.clipboardData?.items?.length) {
+        for (const item of Array.from(e.clipboardData.items)) {
+          if (item.kind === 'file') {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+
+      if (files.length > 0) {
+        e.preventDefault();
+        void handleFilesSelect(files);
+      }
+    };
+
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [selectedFile, handleFilesSelect]);
 
   // Global window drag-and-drop when on the file picker screen
   useEffect(() => {
@@ -327,11 +433,16 @@ export function SendView({ onNavigate }: SendViewProps) {
   const handleReset = async () => {
     await teardownSession();
     setSelectedFile(null);
+    setManifestFiles([]);
     setShareUrl(null);
     setTransferId(null);
     setSenderSecret(null);
     setEncryptionKey(null);
+    setFileSha256(null);
     setInitError(null);
+    setPassphrase('');
+    setShowPassphraseInput(false);
+    setRetentionMode('burn_after_download');
     setP2pConnectionType(null);
     setP2pProgress(null);
     updateCloudState('idle');
@@ -470,7 +581,7 @@ export function SendView({ onNavigate }: SendViewProps) {
             <p className="text-sm font-medium text-white">
               {isBundling
                 ? 'Bundling files into encrypted archive...'
-                : 'Drop files anywhere, or click to select'}
+                : 'Drop files, paste (Ctrl+V), or click to select'}
             </p>
             <p className="mt-1.5 font-mono text-xs text-[#A3A3A3]">
               UNLIMITED P2P STREAMING · CLOUD FALLBACK UP TO {formatBytes(MAX_CLOUD_BYTES, 0)}
@@ -524,15 +635,19 @@ export function SendView({ onNavigate }: SendViewProps) {
                 <p className="text-sm font-medium text-white truncate">{selectedFile.name}</p>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[#A3A3A3]">
                   <span>{formatBytes(selectedFile.size)}</span>
+                  {manifestFiles.length > 1 && <span>{manifestFiles.length} FILES</span>}
                   {keyFingerprint && <span>KEY #{keyFingerprint}</span>}
+                  {fileSha256 && <span>SHA-256 · {shortSha256(fileSha256)}</span>}
                   {transferId && <span>ID {shortHash(transferId, 6, 4)}</span>}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <span className="px-2.5 py-1 border border-[#262626] bg-black font-mono text-[11px] tracking-wider text-white">
-                {connectionBadgeLabel}
-              </span>
+              {shareUrl && (
+                <span className="px-2.5 py-1 border border-[#262626] bg-black font-mono text-[11px] tracking-wider text-white">
+                  {connectionBadgeLabel}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => void handleReset()}
@@ -552,6 +667,86 @@ export function SendView({ onNavigate }: SendViewProps) {
             </div>
           )}
 
+          {/* Post-selection controls shown before link creation */}
+          {!shareUrl && !initError && (
+            <div className="p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3]">
+                  Cloud Fallback Retention
+                </span>
+                <div className="inline-flex border border-[#262626] bg-black p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setRetentionMode('burn_after_download')}
+                    className={`px-3 py-1 font-mono text-[11px] transition-colors ${
+                      retentionMode === 'burn_after_download'
+                        ? 'bg-white text-black font-medium'
+                        : 'text-[#A3A3A3] hover:text-white'
+                    }`}
+                  >
+                    BURN AFTER 1 DOWNLOAD
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRetentionMode('24h')}
+                    className={`px-3 py-1 font-mono text-[11px] transition-colors ${
+                      retentionMode === '24h'
+                        ? 'bg-white text-black font-medium'
+                        : 'text-[#A3A3A3] hover:text-white'
+                    }`}
+                  >
+                    24 HOURS
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                {!showPassphraseInput ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowPassphraseInput(true)}
+                    className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#A3A3A3] hover:text-white transition-colors"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    ADD PASSPHRASE
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={passphrase}
+                      onChange={(e) => setPassphrase(e.target.value)}
+                      placeholder="Optional passphrase or PIN..."
+                      aria-label="Optional passphrase or PIN"
+                      className="flex-1 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white placeholder:text-[#737373] focus:outline-none focus:border-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPassphrase('');
+                        setShowPassphraseInput(false);
+                      }}
+                      className="px-3 py-2 border border-[#262626] bg-[#171717] font-mono text-xs text-[#A3A3A3] hover:text-white transition-colors"
+                    >
+                      REMOVE
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={isPreparingLink}
+                onClick={() => void handleCreateLink()}
+                className="w-full py-3 bg-white text-black font-mono text-xs font-medium tracking-wider hover:bg-[#E5E5E5] transition-colors disabled:opacity-60"
+              >
+                {isPreparingLink
+                  ? 'COMPUTING SHA-256 & ENCRYPTING...'
+                  : 'GENERATE ENCRYPTED SHARE LINK'}
+              </button>
+            </div>
+          )}
+
           {shareUrl && (
             <div className="p-5 flex flex-col sm:flex-row sm:items-center gap-4">
               <div className="flex-1 min-w-0 space-y-2.5">
@@ -560,7 +755,7 @@ export function SendView({ onNavigate }: SendViewProps) {
                     Shareable E2EE Link
                   </span>
                   <span className="font-mono text-[11px] text-[#A3A3A3]">
-                    #k= stays in browser
+                    {passphrase.trim() ? 'PBKDF2 + #k=' : '#k= stays in browser'}
                   </span>
                 </div>
                 <div className="flex items-stretch gap-2">
@@ -679,7 +874,9 @@ export function SendView({ onNavigate }: SendViewProps) {
                     <p className="text-xs text-[#A3A3A3]">
                       {cloudDisabledBySize
                         ? `Disabled: file exceeds ${formatBytes(MAX_CLOUD_BYTES, 0)} cloud limit.`
-                        : 'Encrypt & store temporarily in cloud. Auto-deletes after download.'}
+                        : retentionMode === '24h'
+                          ? 'Encrypt & store in cloud for 24 hours.'
+                          : 'Encrypt & store temporarily in cloud. Burns after 1 download.'}
                     </p>
                   </div>
                   <button
@@ -738,7 +935,9 @@ export function SendView({ onNavigate }: SendViewProps) {
                   <ShieldCheck className="h-4 w-4 text-white shrink-0 mt-0.5" />
                   <div className="space-y-1">
                     <p className="text-xs font-medium text-white">
-                      Saved to Cloud. Safe to close your laptop. Auto-deletes after download.
+                      {retentionMode === '24h'
+                        ? 'Saved to Cloud. Safe to close your laptop. Available for 24 hours.'
+                        : 'Saved to Cloud. Safe to close your laptop. Auto-deletes after download.'}
                     </p>
                     <p className="font-mono text-[11px] text-[#A3A3A3]">
                       Receiver will automatically stream & decrypt using the same link.

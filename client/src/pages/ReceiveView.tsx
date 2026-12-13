@@ -5,13 +5,21 @@ import {
   Cloud,
   Download,
   File as FileIcon,
+  KeyRound,
   Radio,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   WifiOff,
 } from 'lucide-react';
 import { downloadFileFromCloud } from '../lib/cloudDownload';
-import { importKeyFromBase64Url, parseHashKey } from '../lib/crypto';
+import {
+  decryptManifest,
+  derivePassphraseKey,
+  importKeyFromBase64Url,
+  parseHashKey,
+  type TransferManifest,
+} from '../lib/crypto';
 import {
   LARGE_FILE_FALLBACK_WARNING_BYTES,
   SaveCancelledError,
@@ -19,6 +27,7 @@ import {
   supportsFileSystemAccess,
 } from '../lib/fileWriter';
 import { formatBytes, formatEta, formatSpeed, shortHash } from '../lib/format';
+import { shortSha256 } from '../lib/sha256';
 import {
   MAX_CLOUD_BYTES,
   fetchPublicTransfer,
@@ -43,6 +52,7 @@ interface ReceiveViewProps {
 
 type DownloadPhase =
   | 'loading'
+  | 'passphrase_required'
   | 'ready'
   | 'downloading'
   | 'completed_p2p'
@@ -58,9 +68,18 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
   const [phase, setPhase] = useState<DownloadPhase>('loading');
   const [transfer, setTransfer] = useState<PublicTransfer | null>(null);
   const [mode, setMode] = useState<TransferMode>('p2p');
+  const [rawHashKey, setRawHashKey] = useState<string | null>(null);
   const [encryptionKey, setEncryptionKey] = useState<CryptoKey | null>(null);
-  const [senderOnline, setSenderOnline] = useState(false);
+  const [manifest, setManifest] = useState<TransferManifest | null>(null);
+  const [verifiedSha256, setVerifiedSha256] = useState<string | null>(null);
+  const [shaMismatch, setShaMismatch] = useState(false);
+  const [cloudDeleted, setCloudDeleted] = useState(true);
 
+  const [passphrase, setPassphrase] = useState('');
+  const [passphraseError, setPassphraseError] = useState<string | null>(null);
+  const [isUnlocking, setIsUnlocking] = useState(false);
+
+  const [senderOnline, setSenderOnline] = useState(false);
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [connectionType, setConnectionType] = useState<P2PConnectionType | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -75,6 +94,35 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     }
   }, []);
 
+  const setupSignaling = useCallback(
+    (record: PublicTransfer) => {
+      if (record.mode !== 'p2p' && record.mode !== 'cloud_uploading') return;
+      if (receiverChannelRef.current) return;
+
+      const channel = createP2PReceiverChannel({
+        transferId: record.id,
+        onSenderPresenceChange: (online) => {
+          setSenderOnline(online);
+          if (online) {
+            setP2pFailureReason((prev) => (prev === 'sender_offline' ? null : prev));
+          }
+        },
+        onModeSwitched: (newMode) => {
+          setMode(newMode);
+          setP2pFailureReason(null);
+          setErrorMessage(null);
+          if (newMode === 'cloud_ready') {
+            setFallbackRequested(false);
+            setNotice('Cloud Fallback is ready. Click below to download & decrypt.');
+          }
+        },
+      });
+      receiverChannelRef.current = channel;
+      setSenderOnline(channel.isSenderOnline());
+    },
+    []
+  );
+
   useEffect(() => {
     let cancelled = false;
 
@@ -84,6 +132,9 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       setP2pFailureReason(null);
       setFallbackRequested(false);
       setNotice(null);
+      setManifest(null);
+      setVerifiedSha256(null);
+      setShaMismatch(false);
 
       const rawKey = parseHashKey(window.location.hash);
       if (!rawKey) {
@@ -94,9 +145,9 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
         return;
       }
 
-      let importedKey: CryptoKey;
+      let baseKey: CryptoKey;
       try {
-        importedKey = await importKeyFromBase64Url(rawKey);
+        baseKey = await importKeyFromBase64Url(rawKey);
       } catch (err) {
         setPhase('error');
         setErrorMessage(
@@ -131,37 +182,28 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           return;
         }
 
-        setEncryptionKey(importedKey);
+        setRawHashKey(rawKey);
         setTransfer(record);
         setMode(record.mode);
-        setPhase('ready');
 
-        if (record.mode === 'p2p' || record.mode === 'cloud_uploading') {
-          const channel = createP2PReceiverChannel({
-            transferId,
-            onSenderPresenceChange: (online) => {
-              if (!cancelled) {
-                setSenderOnline(online);
-                if (online) {
-                  setP2pFailureReason((prev) => (prev === 'sender_offline' ? null : prev));
-                }
-              }
-            },
-            onModeSwitched: (newMode) => {
-              if (!cancelled) {
-                setMode(newMode);
-                setP2pFailureReason(null);
-                setErrorMessage(null);
-                if (newMode === 'cloud_ready') {
-                  setFallbackRequested(false);
-                  setNotice('Cloud Fallback is ready. Click below to download & decrypt.');
-                }
-              }
-            },
-          });
-          receiverChannelRef.current = channel;
-          setSenderOnline(channel.isSenderOnline());
+        if (record.passphrase_salt) {
+          setPhase('passphrase_required');
+          setupSignaling(record);
+          return;
         }
+
+        setEncryptionKey(baseKey);
+        if (record.encrypted_manifest) {
+          try {
+            const decoded = await decryptManifest(baseKey, record.encrypted_manifest);
+            if (!cancelled) setManifest(decoded);
+          } catch {
+            // fallback gracefully to public metadata if manifest decryption fails
+          }
+        }
+
+        setPhase('ready');
+        setupSignaling(record);
       } catch (err) {
         if (!cancelled) {
           setPhase('error');
@@ -181,7 +223,39 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       void receiverChannelRef.current?.destroy();
       receiverChannelRef.current = null;
     };
-  }, [transferId, releaseWakeLock]);
+  }, [transferId, releaseWakeLock, setupSignaling]);
+
+  const handleUnlockPassphrase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transfer || !rawHashKey || !transfer.passphrase_salt) return;
+
+    const trimmed = passphrase.trim();
+    if (!trimmed) {
+      setPassphraseError('Enter the transfer passphrase.');
+      return;
+    }
+
+    setIsUnlocking(true);
+    setPassphraseError(null);
+
+    try {
+      const derived = await derivePassphraseKey(
+        rawHashKey,
+        trimmed,
+        transfer.passphrase_salt
+      );
+      if (transfer.encrypted_manifest) {
+        const decoded = await decryptManifest(derived, transfer.encrypted_manifest);
+        setManifest(decoded);
+      }
+      setEncryptionKey(derived);
+      setPhase('ready');
+    } catch {
+      setPassphraseError('Incorrect passphrase — please try again.');
+    } finally {
+      setIsUnlocking(false);
+    }
+  };
 
   const handleRequestCloudFallback = async () => {
     const channel = receiverChannelRef.current;
@@ -197,6 +271,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     setErrorMessage(null);
     setP2pFailureReason(null);
     setNotice(null);
+    setShaMismatch(false);
 
     let writer;
     try {
@@ -226,10 +301,11 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     });
 
     wakeLockReleaseRef.current = await acquireWakeLock();
+    const expectedSha = manifest?.sha256 || transfer.file_hash || null;
 
     if (mode === 'cloud_ready') {
       try {
-        await downloadFileFromCloud({
+        const result = await downloadFileFromCloud({
           transferId: transfer.id,
           totalBytes: transfer.file_size,
           encryptionKey,
@@ -238,6 +314,11 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           signal: abortController.signal,
         });
         await releaseWakeLock();
+        setVerifiedSha256(result.sha256);
+        setCloudDeleted(result.deleted);
+        if (expectedSha && result.sha256 !== expectedSha) {
+          setShaMismatch(true);
+        }
         setPhase('completed_cloud');
       } catch (err) {
         await releaseWakeLock();
@@ -261,7 +342,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     }
 
     try {
-      await channel.startDownload({
+      const actualSha = await channel.startDownload({
         encryptionKey,
         writer,
         onConnectionTypeChange: setConnectionType,
@@ -269,6 +350,10 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
         signal: abortController.signal,
       });
       await releaseWakeLock();
+      setVerifiedSha256(actualSha);
+      if (expectedSha && actualSha && actualSha !== expectedSha) {
+        setShaMismatch(true);
+      }
       setPhase('completed_p2p');
     } catch (err) {
       await releaseWakeLock();
@@ -284,7 +369,6 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
         setP2pFailureReason(err.reason);
         setErrorMessage(err.message);
 
-        // Automatically request Cloud Fallback if eligible & sender is online
         if (
           transfer.file_size <= MAX_CLOUD_BYTES &&
           channel.isSenderOnline() &&
@@ -365,6 +449,8 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     transfer.file_size <= MAX_CLOUD_BYTES &&
     p2pFailureReason !== null;
 
+  const expectedSha = manifest?.sha256 || transfer.file_hash || null;
+
   return (
     <div className="space-y-4">
       <div className="border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]">
@@ -375,9 +461,10 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
             </div>
             <div className="min-w-0">
               <p className="text-sm font-medium text-white truncate">{transfer.file_name}</p>
-              <p className="mt-1 font-mono text-xs text-[#A3A3A3]">
-                {formatBytes(transfer.file_size)}
-              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[#A3A3A3]">
+                <span>{formatBytes(transfer.file_size)}</span>
+                {expectedSha && <span>SHA-256 · {shortSha256(expectedSha)}</span>}
+              </div>
             </div>
           </div>
 
@@ -411,17 +498,77 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           </span>
         </div>
 
-        {showFallbackWarning && phase !== 'completed_p2p' && phase !== 'completed_cloud' && (
-          <div className="p-4 bg-[#111111] flex items-start gap-3">
-            <AlertTriangle className="h-4 w-4 text-white shrink-0 mt-0.5" />
-            <p className="text-xs text-[#A3A3A3]">
-              Your browser does not support the File System Access API. Files over 500 MB use an
-              IndexedDB/Blob fallback and may require extra disk or memory headroom.
+        {/* Encrypted File Manifest */}
+        {manifest && manifest.files.length > 0 && phase !== 'passphrase_required' && (
+          <div className="px-5 py-3 bg-black/40 space-y-1.5">
+            <p className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3]">
+              {manifest.files.length === 1
+                ? 'INCLUDED FILE'
+                : `INCLUDED FILES (${manifest.files.length})`}
             </p>
+            <ul className="space-y-1 max-h-28 overflow-y-auto">
+              {manifest.files.map((item, idx) => (
+                <li
+                  key={`${item.name}-${idx}`}
+                  className="flex items-center justify-between gap-4 font-mono text-xs text-[#A3A3A3]"
+                >
+                  <span className="truncate text-white">{item.name}</span>
+                  <span className="shrink-0">{formatBytes(item.size)}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
 
+        {showFallbackWarning &&
+          phase !== 'completed_p2p' &&
+          phase !== 'completed_cloud' &&
+          phase !== 'passphrase_required' && (
+            <div className="p-4 bg-[#111111] flex items-start gap-3">
+              <AlertTriangle className="h-4 w-4 text-white shrink-0 mt-0.5" />
+              <p className="text-xs text-[#A3A3A3]">
+                Your browser does not support the File System Access API. Files over 500 MB use an
+                IndexedDB/Blob fallback and may require extra disk or memory headroom.
+              </p>
+            </div>
+          )}
+
         <div className="p-5 space-y-4">
+          {phase === 'passphrase_required' && (
+            <form onSubmit={(e) => void handleUnlockPassphrase(e)} className="space-y-3">
+              <div className="flex items-center gap-2 text-xs text-white font-medium">
+                <KeyRound className="h-4 w-4 text-[#A3A3A3]" />
+                This transfer is protected by a passphrase
+              </div>
+              <div className="flex items-stretch gap-2">
+                <input
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => {
+                    setPassphrase(e.target.value);
+                    if (passphraseError) setPassphraseError(null);
+                  }}
+                  placeholder="Enter passphrase or PIN..."
+                  aria-label="Enter passphrase or PIN"
+                  autoFocus
+                  className="flex-1 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white placeholder:text-[#737373] focus:outline-none focus:border-white"
+                />
+                <button
+                  type="submit"
+                  disabled={isUnlocking}
+                  className="px-4 py-2 bg-white text-black font-mono text-xs font-medium hover:bg-[#E5E5E5] transition-colors shrink-0 disabled:opacity-60"
+                >
+                  {isUnlocking ? 'UNLOCKING...' : 'UNLOCK'}
+                </button>
+              </div>
+              {passphraseError && (
+                <p className="font-mono text-xs text-white" role="alert">
+                  {passphraseError}
+                </p>
+              )}
+            </form>
+          )}
+
           {notice && (
             <p className="font-mono text-xs text-white border border-[#262626] bg-black p-3">
               {notice}
@@ -527,13 +674,18 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           {phase === 'completed_p2p' && (
             <div className="flex items-start gap-3 border border-[#262626] bg-black p-4">
               <CheckCircle2 className="h-4 w-4 text-white shrink-0 mt-0.5" />
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <p className="text-xs font-medium text-white">
                   Download complete — verified and written directly to disk.
                 </p>
-                <p className="font-mono text-[11px] text-[#A3A3A3]">
-                  Transferred peer-to-peer with AES-256-GCM encryption.
-                </p>
+                {verifiedSha256 && (
+                  <p className="inline-flex items-center gap-1.5 font-mono text-[11px] text-white">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {shaMismatch
+                      ? `SHA-256 MISMATCH · ${shortSha256(verifiedSha256)}`
+                      : `SHA-256 VERIFIED · ${shortSha256(verifiedSha256)}`}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -541,13 +693,20 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           {phase === 'completed_cloud' && (
             <div className="flex items-start gap-3 border border-[#262626] bg-black p-4">
               <CheckCircle2 className="h-4 w-4 text-white shrink-0 mt-0.5" />
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <p className="text-xs font-medium text-white">
-                  Download complete — file permanently erased from cloud
+                  {cloudDeleted
+                    ? 'Download complete — file permanently erased from cloud'
+                    : 'Download complete — cloud copy remains available for 24 hours'}
                 </p>
-                <p className="font-mono text-[11px] text-[#A3A3A3]">
-                  All bytes flushed to disk before burn-after-download confirmation.
-                </p>
+                {verifiedSha256 && (
+                  <p className="inline-flex items-center gap-1.5 font-mono text-[11px] text-white">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {shaMismatch
+                      ? `SHA-256 MISMATCH · ${shortSha256(verifiedSha256)}`
+                      : `SHA-256 VERIFIED · ${shortSha256(verifiedSha256)}`}
+                  </p>
+                )}
               </div>
             </div>
           )}

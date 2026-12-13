@@ -165,3 +165,88 @@ export function parseHashKey(hash: string = window.location.hash): string | null
   const k = params.get('k');
   return k && k.trim().length > 0 ? k.trim() : null;
 }
+
+export const PBKDF2_ITERATIONS = 120_000;
+
+export function generatePassphraseSalt(): string {
+  const salt = new Uint8Array(16);
+  window.crypto.getRandomValues(salt);
+  return base64UrlEncode(salt);
+}
+
+/**
+ * Combines the URL-hash key material with a user passphrase via PBKDF2-SHA256
+ * (>= 100,000 iterations) to derive the final AES-256-GCM encryption/decryption key.
+ */
+export async function derivePassphraseKey(
+  urlKeyBase64Url: string,
+  passphrase: string,
+  saltBase64Url: string
+): Promise<CryptoKey> {
+  const urlKeyBytes = base64UrlDecode(urlKeyBase64Url);
+  const passBytes = new TextEncoder().encode(passphrase);
+  const combined = new Uint8Array(urlKeyBytes.byteLength + passBytes.byteLength);
+  combined.set(urlKeyBytes, 0);
+  combined.set(passBytes, urlKeyBytes.byteLength);
+
+  const keyMaterial = await window.crypto.subtle.importKey(
+    'raw',
+    combined,
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+
+  const salt = base64UrlDecode(saltBase64Url);
+  return window.crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export interface TransferManifest {
+  files: { name: string; size: number }[];
+  sha256: string;
+}
+
+export async function encryptManifest(
+  key: CryptoKey,
+  manifest: TransferManifest
+): Promise<string> {
+  const iv = new Uint8Array(12);
+  window.crypto.getRandomValues(iv);
+  const plaintext = new TextEncoder().encode(JSON.stringify(manifest));
+  const ciphertext = new Uint8Array(
+    await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext)
+  );
+  const combined = new Uint8Array(12 + ciphertext.byteLength);
+  combined.set(iv, 0);
+  combined.set(ciphertext, 12);
+  return base64UrlEncode(combined);
+}
+
+export async function decryptManifest(
+  key: CryptoKey,
+  encoded: string
+): Promise<TransferManifest> {
+  const combined = base64UrlDecode(encoded);
+  if (combined.byteLength <= 12) {
+    throw new Error('Malformed encrypted manifest.');
+  }
+  const iv = new Uint8Array(combined.subarray(0, 12));
+  const ciphertext = new Uint8Array(combined.subarray(12));
+  const plaintext = await window.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    ciphertext
+  );
+  return JSON.parse(new TextDecoder().decode(plaintext)) as TransferManifest;
+}

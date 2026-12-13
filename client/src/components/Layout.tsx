@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ExternalLink, HelpCircle, Lock, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  HelpCircle,
+  Lock,
+  X,
+} from 'lucide-react';
+import { detectInAppBrowser, hasWebCryptoSubtle } from '../lib/capabilities';
 
 const GITHUB_REPO_URL =
   (import.meta.env.VITE_GITHUB_URL as string | undefined)?.trim() ||
@@ -13,9 +22,14 @@ interface LayoutProps {
 
 export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProps) {
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState(false);
+  const [bannerCopied, setBannerCopied] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(false);
+
+  const isInApp = detectInAppBrowser();
+  const webCryptoSupported = hasWebCryptoSubtle();
 
   useEffect(() => {
     if (howItWorksOpen) {
@@ -55,8 +69,56 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
     }
   }, [howItWorksOpen]);
 
+  const handleCopyCurrentUrl = async () => {
+    await navigator.clipboard.writeText(window.location.href);
+    setBannerCopied(true);
+    setTimeout(() => setBannerCopied(false), 2000);
+  };
+
   return (
     <div className="min-h-screen bg-black text-white flex flex-col overflow-x-hidden">
+      {isInApp && !inAppBannerDismissed && (
+        <div
+          role="region"
+          aria-label="In-app browser warning"
+          className="border-b border-[#262626] bg-[#0A0A0A] px-4 py-2"
+        >
+          <div className="max-w-2xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[#A3A3A3]">
+              In-app browser detected — open in Chrome or Safari for reliable P2P &amp; large
+              encrypted downloads.
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleCopyCurrentUrl()}
+                className="px-2.5 py-1 border border-[#262626] bg-black font-mono text-[11px] text-white hover:bg-white hover:text-black transition-colors inline-flex items-center gap-1"
+              >
+                {bannerCopied ? (
+                  <>
+                    <Check className="w-3 h-3" />
+                    COPIED
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    COPY LINK
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setInAppBannerDismissed(true)}
+                aria-label="Dismiss in-app browser banner"
+                className="p-1 text-[#A3A3A3] hover:text-white transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <header className="border-b border-[#262626] bg-[#0A0A0A]">
         <div className="max-w-2xl mx-auto px-5 h-14 flex items-center justify-between">
           <a
@@ -101,7 +163,23 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 py-6">
-        <div className="w-full max-w-2xl">{children}</div>
+        <div className="w-full max-w-2xl">
+          {!webCryptoSupported ? (
+            <div className="border border-[#262626] bg-[#0A0A0A] p-8 space-y-3">
+              <div className="flex items-center gap-2.5 text-white">
+                <AlertTriangle className="h-4 w-4 text-white" />
+                <h1 className="text-base font-medium">Unsupported browser environment</h1>
+              </div>
+              <p className="text-sm text-[#A3A3A3]">
+                Web Crypto (<code className="text-white">crypto.subtle</code>) is unavailable in
+                this context. Open VoidShare over HTTPS in a modern browser such as Chrome,
+                Firefox, Safari, or Edge.
+              </p>
+            </div>
+          ) : (
+            children
+          )}
+        </div>
       </main>
 
       <footer className="border-t border-[#262626] bg-[#0A0A0A]">
@@ -167,18 +245,19 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
                 <p>
                   Every transfer generates a fresh 256-bit AES-GCM key in your browser. The key
                   is placed exclusively in the URL fragment (<code className="text-white">#k=...</code>),
-                  which browsers never transmit to servers.
+                  which browsers never transmit to servers. Optional passphrases derive the key
+                  via PBKDF2-SHA256 (120,000 iterations).
                 </p>
               </div>
 
               <div className="space-y-1">
                 <p className="font-mono text-[11px] uppercase tracking-wider text-white">
-                  2. ZERO-RAM STREAMING
+                  2. ZERO-RAM STREAMING & SHA-256
                 </p>
                 <p>
-                  Files are read and encrypted in small chunks (32 KB for P2P, 64 KB for cloud)
-                  and streamed directly to the receiver&apos;s hard drive via the File System Access
-                  API without buffering the full file in memory.
+                  Files are hashed incrementally, encrypted in 32–64 KB chunks, and streamed
+                  directly to the receiver&apos;s hard drive via the File System Access API without
+                  buffering the full file in memory.
                 </p>
               </div>
 
@@ -189,8 +268,8 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
                 <p>
                   Live P2P streams unlimited file sizes directly between peers while the sender
                   tab stays open. If you need to close your laptop or a strict NAT blocks P2P,
-                  Cloud Fallback encrypts and stores files up to 1000 MB temporarily — permanently
-                  erased immediately after download or after 24 hours.
+                  Cloud Fallback encrypts and stores files up to 1000 MB temporarily — burned
+                  after 1 download or expired after 24 hours.
                 </p>
               </div>
             </div>

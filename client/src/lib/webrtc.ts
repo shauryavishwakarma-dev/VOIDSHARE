@@ -7,6 +7,7 @@ import {
   generateBaseIv,
 } from './crypto';
 import type { DiskFileWriter } from './fileWriter';
+import { IncrementalSha256 } from './sha256';
 import { getSupabaseClient, type TransferMode } from './supabase';
 
 export const P2P_CHUNK_SIZE = 32 * 1024; // 32 KB for cross-browser mobile SCTP stability
@@ -519,7 +520,7 @@ export interface P2PReceiverChannel {
     onConnectionTypeChange?: (type: P2PConnectionType) => void;
     onProgress: (progress: TransferProgress) => void;
     signal?: AbortSignal;
-  }): Promise<void>;
+  }): Promise<string>;
   destroy(): Promise<void>;
 }
 
@@ -606,7 +607,7 @@ export function createP2PReceiverChannel(params: {
     },
 
     startDownload({ encryptionKey, writer, onConnectionTypeChange, onProgress, signal }) {
-      return new Promise<void>((resolve, reject) => {
+      return new Promise<string>((resolve, reject) => {
         if (switchedMode === 'cloud_ready') {
           reject(new ModeSwitchedError('cloud_ready'));
           return;
@@ -637,7 +638,7 @@ export function createP2PReceiverChannel(params: {
           }
         }, CONNECT_TIMEOUT_MS);
 
-        const finish = (err?: unknown) => {
+        const finish = (err?: unknown, sha256Hex?: string) => {
           if (settled) return;
           settled = true;
           clearTimeout(connectTimeout);
@@ -648,7 +649,7 @@ export function createP2PReceiverChannel(params: {
           onSenderLeftInternal = null;
           pc.close();
           if (err) reject(err);
-          else resolve();
+          else resolve(sha256Hex ?? '');
         };
 
         if (signal) {
@@ -774,6 +775,7 @@ export function createP2PReceiverChannel(params: {
           let totalSize = 0;
           let bytesReceived = 0;
           const receivedChunks = new Set<number>();
+          const hasher = new IncrementalSha256();
           const startedAt = performance.now();
           let writeChain = Promise.resolve();
 
@@ -790,7 +792,7 @@ export function createP2PReceiverChannel(params: {
                     if (dc.readyState === 'open') {
                       dc.send(JSON.stringify({ type: 'ack-eof' } satisfies AckEofPacket));
                     }
-                    finish();
+                    finish(undefined, hasher.hex());
                   })
                   .catch(async (err) => {
                     await writer.abort();
@@ -822,6 +824,7 @@ export function createP2PReceiverChannel(params: {
                     chunkIndex,
                     ciphertext
                   );
+                  hasher.update(plaintext);
                   await writer.write(plaintext);
                   bytesReceived += plaintext.byteLength;
                   const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);

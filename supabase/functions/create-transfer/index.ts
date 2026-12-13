@@ -6,6 +6,10 @@ interface CreateTransferBody {
   file_name?: unknown;
   file_size?: unknown;
   mime_type?: unknown;
+  file_hash?: unknown;
+  retention_mode?: unknown;
+  passphrase_salt?: unknown;
+  encrypted_manifest?: unknown;
 }
 
 Deno.serve(async (req: Request) => {
@@ -29,6 +33,20 @@ Deno.serve(async (req: Request) => {
     typeof body.mime_type === 'string' && body.mime_type.trim().length > 0
       ? body.mime_type.trim()
       : 'application/octet-stream';
+  const fileHash =
+    typeof body.file_hash === 'string' && body.file_hash.trim().length > 0
+      ? body.file_hash.trim()
+      : null;
+  const retentionMode =
+    body.retention_mode === '24h' ? '24h' : 'burn_after_download';
+  const passphraseSalt =
+    typeof body.passphrase_salt === 'string' && body.passphrase_salt.trim().length > 0
+      ? body.passphrase_salt.trim()
+      : null;
+  const encryptedManifest =
+    typeof body.encrypted_manifest === 'string' && body.encrypted_manifest.trim().length > 0
+      ? body.encrypted_manifest.trim()
+      : null;
 
   if (!fileName || fileName.length > 512) {
     return errorResponse('file_name must be a non-empty string (max 512 chars)', 400);
@@ -50,6 +68,10 @@ Deno.serve(async (req: Request) => {
         file_name: fileName,
         file_size: fileSize,
         mime_type: mimeType,
+        file_hash: fileHash,
+        retention_mode: retentionMode,
+        passphrase_salt: passphraseSalt,
+        encrypted_manifest: encryptedManifest,
         mode: 'p2p',
         sender_online: true,
         sender_secret: senderSecret,

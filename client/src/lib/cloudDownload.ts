@@ -5,6 +5,7 @@ import {
   decryptChunk,
 } from './crypto';
 import type { DiskFileWriter } from './fileWriter';
+import { IncrementalSha256 } from './sha256';
 import { invokeEdgeFunction } from './supabase';
 import type { TransferProgress } from './webrtc';
 
@@ -57,6 +58,12 @@ class RollingByteBuffer {
   }
 }
 
+export interface CloudDownloadResult {
+  sha256: string;
+  deleted: boolean;
+  retentionMode: string;
+}
+
 export async function downloadFileFromCloud(params: {
   transferId: string;
   totalBytes: number;
@@ -64,7 +71,7 @@ export async function downloadFileFromCloud(params: {
   writer: DiskFileWriter;
   onProgress: (progress: TransferProgress) => void;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<CloudDownloadResult> {
   const { transferId, totalBytes, encryptionKey, writer, onProgress, signal } = params;
 
   const { url, signedUrl, urls, download_secret } =
@@ -82,6 +89,7 @@ export async function downloadFileFromCloud(params: {
   }
 
   const buffer = new RollingByteBuffer();
+  const hasher = new IncrementalSha256();
   const startedAt = performance.now();
 
   let baseIv: Uint8Array<ArrayBuffer> | null = null;
@@ -125,6 +133,7 @@ export async function downloadFileFromCloud(params: {
           buffer.consume(CHUNK_FRAME_HEADER_BYTES);
           const ciphertext = buffer.consume(ciphertextLen);
           const plaintext = await decryptChunk(encryptionKey, baseIv, chunkIndex, ciphertext);
+          hasher.update(plaintext);
           await writer.write(plaintext);
 
           bytesWritten += plaintext.byteLength;
@@ -153,9 +162,18 @@ export async function downloadFileFromCloud(params: {
     throw err;
   }
 
-  await invokeEdgeFunction('complete-transfer', {
+  const completeRes = await invokeEdgeFunction<{
+    deleted?: boolean;
+    retention_mode?: string;
+  }>('complete-transfer', {
     transfer_id: transferId,
     download_secret,
     action: 'downloaded',
   });
+
+  return {
+    sha256: hasher.hex(),
+    deleted: completeRes?.deleted ?? true,
+    retentionMode: completeRes?.retention_mode ?? 'burn_after_download',
+  };
 }

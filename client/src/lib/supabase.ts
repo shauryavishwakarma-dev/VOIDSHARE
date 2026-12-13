@@ -1,13 +1,18 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 export type TransferMode = 'p2p' | 'cloud_uploading' | 'cloud_ready' | 'deleted' | 'expired';
+export type RetentionMode = 'burn_after_download' | '24h';
 
 export interface PublicTransfer {
   id: string;
   file_name: string;
   file_size: number;
   mime_type?: string | null;
+  file_hash?: string | null;
   mode: TransferMode;
+  retention_mode?: RetentionMode;
+  passphrase_salt?: string | null;
+  encrypted_manifest?: string | null;
   expires_at?: string | null;
   created_at?: string;
 }
@@ -91,7 +96,9 @@ export async function fetchPublicTransfer(transferId: string): Promise<PublicTra
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('public_transfers')
-    .select('id, file_name, file_size, mime_type, mode, expires_at, created_at')
+    .select(
+      'id, file_name, file_size, mime_type, file_hash, mode, retention_mode, passphrase_salt, encrypted_manifest, expires_at, created_at'
+    )
     .eq('id', transferId)
     .maybeSingle();
 
@@ -105,6 +112,10 @@ export async function createTransferRecord(params: {
   fileName: string;
   fileSize: number;
   mimeType: string;
+  fileHash?: string | null;
+  retentionMode?: RetentionMode;
+  passphraseSalt?: string | null;
+  encryptedManifest?: string | null;
 }): Promise<{ transferId: string; senderSecret: string }> {
   const data = await invokeEdgeFunction<{
     id?: string;
@@ -114,6 +125,10 @@ export async function createTransferRecord(params: {
     file_name: params.fileName,
     file_size: params.fileSize,
     mime_type: params.mimeType || 'application/octet-stream',
+    file_hash: params.fileHash ?? null,
+    retention_mode: params.retentionMode ?? 'burn_after_download',
+    passphrase_salt: params.passphraseSalt ?? null,
+    encrypted_manifest: params.encryptedManifest ?? null,
   });
 
   const transferId = data.transfer_id ?? data.id;

@@ -49,7 +49,7 @@ Deno.serve(async (req: Request) => {
     const supabase = getServiceClient();
     const { data: transfer, error } = await supabase
       .from('transfers')
-      .select('id, mode, r2_key, r2_upload_id, sender_secret, download_secret')
+      .select('id, mode, retention_mode, r2_key, r2_upload_id, sender_secret, download_secret')
       .eq('id', transferId)
       .maybeSingle();
 
@@ -72,7 +72,11 @@ Deno.serve(async (req: Request) => {
       }
 
       if (transfer.mode === 'deleted') {
-        return jsonResponse({ deleted: true });
+        return jsonResponse({ deleted: true, retention_mode: transfer.retention_mode });
+      }
+
+      if (transfer.retention_mode === '24h') {
+        return jsonResponse({ deleted: false, retention_mode: '24h' });
       }
 
       if (transfer.r2_key) {
@@ -121,7 +125,7 @@ Deno.serve(async (req: Request) => {
         return errorResponse('Failed to mark transfer deleted', 500);
       }
 
-      return jsonResponse({ deleted: true });
+      return jsonResponse({ deleted: true, retention_mode: 'burn_after_download' });
     }
 
     // action === 'abort_upload'
