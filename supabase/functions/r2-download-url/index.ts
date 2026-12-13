@@ -1,7 +1,12 @@
 import { GetObjectCommand } from 'npm:@aws-sdk/client-s3@^3.750.0';
 import { getSignedUrl } from 'npm:@aws-sdk/s3-request-presigner@^3.750.0';
 import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
-import { getR2BucketName, getR2Client } from '../_shared/r2.ts';
+import {
+  SUPABASE_STORAGE_BUCKET,
+  getR2BucketName,
+  getR2Client,
+  isR2Configured,
+} from '../_shared/r2.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
 interface DownloadUrlBody {
@@ -58,17 +63,28 @@ Deno.serve(async (req: Request) => {
       return errorResponse('Transfer is not ready for cloud download', 409);
     }
 
-    const r2 = getR2Client();
-    const bucket = getR2BucketName();
+    let url: string;
+    if (!isR2Configured()) {
+      const { data: signed, error: signErr } = await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .createSignedUrl(transfer.r2_key, DOWNLOAD_URL_EXPIRES_SECONDS);
 
-    const command = new GetObjectCommand({
-      Bucket: bucket,
-      Key: transfer.r2_key,
-    });
-
-    const url = await getSignedUrl(r2, command, {
-      expiresIn: DOWNLOAD_URL_EXPIRES_SECONDS,
-    });
+      if (signErr || !signed?.signedUrl) {
+        console.error('supabase storage signed download failed:', signErr?.message);
+        return errorResponse('Failed to sign Supabase Storage download URL', 502);
+      }
+      url = signed.signedUrl;
+    } else {
+      const r2 = getR2Client();
+      const bucket = getR2BucketName();
+      const command = new GetObjectCommand({
+        Bucket: bucket,
+        Key: transfer.r2_key,
+      });
+      url = await getSignedUrl(r2, command, {
+        expiresIn: DOWNLOAD_URL_EXPIRES_SECONDS,
+      });
+    }
 
     return jsonResponse({
       url,

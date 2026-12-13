@@ -16,6 +16,7 @@ const MAX_CONCURRENT_UPLOADS = 3;
 interface MultipartInitResponse {
   upload_id?: string;
   uploadId?: string;
+  part_size?: number;
 }
 
 interface SignPartResponse {
@@ -104,9 +105,9 @@ function putPartWithProgress(params: {
       signal.removeEventListener('abort', onAbort);
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '';
-        resolve(etag.replace(/"/g, '').trim());
+        resolve(etag.replace(/"/g, '').trim() || 'part-ok');
       } else {
-        reject(new Error(`R2 part upload failed with status ${xhr.status}`));
+        reject(new Error(`Storage part upload failed with status ${xhr.status}`));
       }
     };
 
@@ -160,15 +161,19 @@ export async function uploadFileToCloud(params: {
     throw new Error('r2-multipart-init did not return an upload_id.');
   }
 
+  const partSliceSize = initRes.part_size && initRes.part_size > 0
+    ? initRes.part_size
+    : CLOUD_PART_PLAINTEXT_SIZE;
+
   const baseIv = generateBaseIv();
-  const totalParts = Math.max(1, Math.ceil(file.size / CLOUD_PART_PLAINTEXT_SIZE));
+  const totalParts = Math.max(1, Math.ceil(file.size / partSliceSize));
   const partLoadedBytes = new Array<number>(totalParts).fill(0);
   const partPlaintextBytes = new Array<number>(totalParts).fill(0);
   const completedParts: UploadedPart[] = [];
 
   for (let i = 0; i < totalParts; i++) {
-    const start = i * CLOUD_PART_PLAINTEXT_SIZE;
-    const end = Math.min(start + CLOUD_PART_PLAINTEXT_SIZE, file.size);
+    const start = i * partSliceSize;
+    const end = Math.min(start + partSliceSize, file.size);
     partPlaintextBytes[i] = end - start;
   }
 
@@ -197,8 +202,8 @@ export async function uploadFileToCloud(params: {
 
       const idx = nextPartIndex++;
       const partNumber = idx + 1;
-      const startOffset = idx * CLOUD_PART_PLAINTEXT_SIZE;
-      const endOffset = Math.min(startOffset + CLOUD_PART_PLAINTEXT_SIZE, file.size);
+      const startOffset = idx * partSliceSize;
+      const endOffset = Math.min(startOffset + partSliceSize, file.size);
 
       const encryptedPartBlob = await encryptSliceForPart({
         file,

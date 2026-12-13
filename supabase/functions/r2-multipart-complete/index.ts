@@ -1,7 +1,11 @@
 import { CompleteMultipartUploadCommand } from 'npm:@aws-sdk/client-s3@^3.750.0';
 import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
-import { getR2BucketName, getR2Client } from '../_shared/r2.ts';
+import {
+  SUPABASE_STORAGE_UPLOAD_ID,
+  getR2BucketName,
+  getR2Client,
+} from '../_shared/r2.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
 interface RawPartInput {
@@ -101,23 +105,25 @@ Deno.serve(async (req: Request) => {
       return errorResponse('Transfer does not have an active multipart upload', 409);
     }
 
-    const r2 = getR2Client();
-    const bucket = getR2BucketName();
+    if (transfer.r2_upload_id !== SUPABASE_STORAGE_UPLOAD_ID) {
+      const r2 = getR2Client();
+      const bucket = getR2BucketName();
 
-    try {
-      await r2.send(
-        new CompleteMultipartUploadCommand({
-          Bucket: bucket,
-          Key: transfer.r2_key,
-          UploadId: transfer.r2_upload_id,
-          MultipartUpload: {
-            Parts: normalizedParts,
-          },
-        })
-      );
-    } catch (r2Err) {
-      console.error('R2 CompleteMultipartUpload failed:', r2Err);
-      return errorResponse('Failed to finalize R2 multipart upload', 502);
+      try {
+        await r2.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: transfer.r2_key,
+            UploadId: transfer.r2_upload_id,
+            MultipartUpload: {
+              Parts: normalizedParts,
+            },
+          })
+        );
+      } catch (r2Err) {
+        console.error('R2 CompleteMultipartUpload failed:', r2Err);
+        return errorResponse('Failed to finalize R2 multipart upload', 502);
+      }
     }
 
     const { error: updateError } = await supabase

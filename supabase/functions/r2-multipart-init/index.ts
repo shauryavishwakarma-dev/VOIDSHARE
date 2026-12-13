@@ -6,9 +6,12 @@ import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
 import {
   R2_PART_SIZE_BYTES,
+  SUPABASE_STORAGE_PART_SIZE_BYTES,
+  SUPABASE_STORAGE_UPLOAD_ID,
   getMaxCloudBytes,
   getR2BucketName,
   getR2Client,
+  isR2Configured,
 } from '../_shared/r2.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
@@ -77,14 +80,37 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    const storageKey = `transfers/${transferId}/${crypto.randomUUID()}.enc`;
+
+    if (!isR2Configured()) {
+      const { error: updateError } = await supabase
+        .from('transfers')
+        .update({
+          mode: 'cloud_uploading',
+          r2_key: storageKey,
+          r2_upload_id: SUPABASE_STORAGE_UPLOAD_ID,
+        })
+        .eq('id', transferId);
+
+      if (updateError) {
+        console.error('supabase storage init DB update failed:', updateError.message);
+        return errorResponse('Failed to persist upload state', 500);
+      }
+
+      return jsonResponse({
+        upload_id: SUPABASE_STORAGE_UPLOAD_ID,
+        r2_key: storageKey,
+        part_size: SUPABASE_STORAGE_PART_SIZE_BYTES,
+      });
+    }
+
     const r2 = getR2Client();
     const bucket = getR2BucketName();
-    const r2Key = `transfers/${transferId}/${crypto.randomUUID()}.enc`;
 
     const createRes = await r2.send(
       new CreateMultipartUploadCommand({
         Bucket: bucket,
-        Key: r2Key,
+        Key: storageKey,
         ContentType: 'application/octet-stream',
       })
     );
@@ -97,7 +123,7 @@ Deno.serve(async (req: Request) => {
       .from('transfers')
       .update({
         mode: 'cloud_uploading',
-        r2_key: r2Key,
+        r2_key: storageKey,
         r2_upload_id: createRes.UploadId,
       })
       .eq('id', transferId);
@@ -108,7 +134,7 @@ Deno.serve(async (req: Request) => {
         .send(
           new AbortMultipartUploadCommand({
             Bucket: bucket,
-            Key: r2Key,
+            Key: storageKey,
             UploadId: createRes.UploadId,
           })
         )
@@ -118,7 +144,7 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({
       upload_id: createRes.UploadId,
-      r2_key: r2Key,
+      r2_key: storageKey,
       part_size: R2_PART_SIZE_BYTES,
     });
   } catch (err) {

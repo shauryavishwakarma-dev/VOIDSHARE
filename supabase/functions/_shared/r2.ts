@@ -3,6 +3,18 @@ import { S3Client } from 'npm:@aws-sdk/client-s3@^3.750.0';
 const DEFAULT_MAX_CLOUD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 
 export const R2_PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const SUPABASE_STORAGE_BUCKET = 'transfers';
+export const SUPABASE_STORAGE_PART_SIZE_BYTES = 48 * 1024 * 1024; // 48 MB plaintext (< 50 MB encrypted)
+export const SUPABASE_STORAGE_UPLOAD_ID = 'supabase-storage';
+
+export function isR2Configured(): boolean {
+  return Boolean(
+    Deno.env.get('R2_ACCOUNT_ID') &&
+      Deno.env.get('R2_ACCESS_KEY_ID') &&
+      Deno.env.get('R2_SECRET_ACCESS_KEY') &&
+      Deno.env.get('R2_BUCKET_NAME')
+  );
+}
 
 export function getR2Client(): S3Client {
   const accountId = Deno.env.get('R2_ACCOUNT_ID');
@@ -34,6 +46,9 @@ export function getR2BucketName(): string {
 }
 
 export function getMaxCloudBytes(): number {
+  if (!isR2Configured()) {
+    return SUPABASE_STORAGE_PART_SIZE_BYTES;
+  }
   const raw = Deno.env.get('MAX_CLOUD_BYTES');
   if (!raw) return DEFAULT_MAX_CLOUD_BYTES;
   const parsed = Number(raw);

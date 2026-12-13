@@ -2,7 +2,12 @@ import { UploadPartCommand } from 'npm:@aws-sdk/client-s3@^3.750.0';
 import { getSignedUrl } from 'npm:@aws-sdk/s3-request-presigner@^3.750.0';
 import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
-import { getR2BucketName, getR2Client } from '../_shared/r2.ts';
+import {
+  SUPABASE_STORAGE_BUCKET,
+  SUPABASE_STORAGE_UPLOAD_ID,
+  getR2BucketName,
+  getR2Client,
+} from '../_shared/r2.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
 interface SignPartBody {
@@ -68,6 +73,22 @@ Deno.serve(async (req: Request) => {
       !transfer.r2_upload_id
     ) {
       return errorResponse('Transfer does not have an active multipart upload', 409);
+    }
+
+    if (transfer.r2_upload_id === SUPABASE_STORAGE_UPLOAD_ID) {
+      const { data: signed, error: signErr } = await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .createSignedUploadUrl(transfer.r2_key);
+
+      if (signErr || !signed?.signedUrl) {
+        console.error('supabase storage sign upload failed:', signErr?.message);
+        return errorResponse('Failed to sign Supabase Storage upload URL', 502);
+      }
+
+      return jsonResponse({
+        url: signed.signedUrl,
+        part_number: partNumber,
+      });
     }
 
     const r2 = getR2Client();

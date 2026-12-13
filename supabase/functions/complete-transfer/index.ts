@@ -4,7 +4,13 @@ import {
 } from 'npm:@aws-sdk/client-s3@^3.750.0';
 import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
-import { getR2BucketName, getR2Client } from '../_shared/r2.ts';
+import {
+  SUPABASE_STORAGE_BUCKET,
+  SUPABASE_STORAGE_UPLOAD_ID,
+  getR2BucketName,
+  getR2Client,
+  isR2Configured,
+} from '../_shared/r2.ts';
 import { getServiceClient } from '../_shared/supabase.ts';
 
 interface CompleteTransferBody {
@@ -70,20 +76,27 @@ Deno.serve(async (req: Request) => {
       }
 
       if (transfer.r2_key) {
-        const r2 = getR2Client();
-        const bucket = getR2BucketName();
-        try {
-          await r2.send(
-            new DeleteObjectCommand({
-              Bucket: bucket,
-              Key: transfer.r2_key,
-            })
-          );
-        } catch (r2Err) {
-          const code = (r2Err as { name?: string })?.name;
-          if (code !== 'NoSuchKey') {
-            console.error('R2 DeleteObject failed:', r2Err);
-            return errorResponse('Failed to delete object from R2', 502);
+        if (!isR2Configured()) {
+          await supabase.storage
+            .from(SUPABASE_STORAGE_BUCKET)
+            .remove([transfer.r2_key])
+            .catch(() => {});
+        } else {
+          const r2 = getR2Client();
+          const bucket = getR2BucketName();
+          try {
+            await r2.send(
+              new DeleteObjectCommand({
+                Bucket: bucket,
+                Key: transfer.r2_key,
+              })
+            );
+          } catch (r2Err) {
+            const code = (r2Err as { name?: string })?.name;
+            if (code !== 'NoSuchKey') {
+              console.error('R2 DeleteObject failed:', r2Err);
+              return errorResponse('Failed to delete object from R2', 502);
+            }
           }
         }
       }
@@ -115,7 +128,11 @@ Deno.serve(async (req: Request) => {
       return errorResponse('Invalid sender_secret', 403);
     }
 
-    if (transfer.r2_key && transfer.r2_upload_id) {
+    if (
+      transfer.r2_key &&
+      transfer.r2_upload_id &&
+      transfer.r2_upload_id !== SUPABASE_STORAGE_UPLOAD_ID
+    ) {
       const r2 = getR2Client();
       const bucket = getR2BucketName();
       try {
@@ -133,6 +150,11 @@ Deno.serve(async (req: Request) => {
           return errorResponse('Failed to abort R2 multipart upload', 502);
         }
       }
+    } else if (transfer.r2_key && transfer.r2_upload_id === SUPABASE_STORAGE_UPLOAD_ID) {
+      await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .remove([transfer.r2_key])
+        .catch(() => {});
     }
 
     const { error: resetError } = await supabase
