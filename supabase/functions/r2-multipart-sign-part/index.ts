@@ -76,9 +76,10 @@ Deno.serve(async (req: Request) => {
     }
 
     if (transfer.r2_upload_id === SUPABASE_STORAGE_UPLOAD_ID) {
+      const partPath = `${transfer.r2_key}/part-${String(partNumber).padStart(5, '0')}.enc`;
       const { data: signed, error: signErr } = await supabase.storage
         .from(SUPABASE_STORAGE_BUCKET)
-        .createSignedUploadUrl(transfer.r2_key);
+        .createSignedUploadUrl(partPath);
 
       if (signErr || !signed?.signedUrl) {
         console.error('supabase storage sign upload failed:', signErr?.message);

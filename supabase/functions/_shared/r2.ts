@@ -4,7 +4,8 @@ const DEFAULT_MAX_CLOUD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 
 export const R2_PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const SUPABASE_STORAGE_BUCKET = 'transfers';
-export const SUPABASE_STORAGE_PART_SIZE_BYTES = 48 * 1024 * 1024; // 48 MB plaintext (< 50 MB encrypted)
+export const SUPABASE_STORAGE_PART_SIZE_BYTES = 40 * 1024 * 1024; // 40 MB per part (< 50 MB Supabase object limit)
+export const SUPABASE_STORAGE_MAX_CLOUD_BYTES = 1000 * 1024 * 1024; // 1000 MB (~1 GB free tier)
 export const SUPABASE_STORAGE_UPLOAD_ID = 'supabase-storage';
 
 export function isR2Configured(): boolean {
@@ -47,7 +48,7 @@ export function getR2BucketName(): string {
 
 export function getMaxCloudBytes(): number {
   if (!isR2Configured()) {
-    return SUPABASE_STORAGE_PART_SIZE_BYTES;
+    return SUPABASE_STORAGE_MAX_CLOUD_BYTES;
   }
   const raw = Deno.env.get('MAX_CLOUD_BYTES');
   if (!raw) return DEFAULT_MAX_CLOUD_BYTES;

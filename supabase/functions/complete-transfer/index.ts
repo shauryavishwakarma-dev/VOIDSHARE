@@ -77,10 +77,16 @@ Deno.serve(async (req: Request) => {
 
       if (transfer.r2_key) {
         if (!isR2Configured()) {
-          await supabase.storage
+          const { data: listed } = await supabase.storage
             .from(SUPABASE_STORAGE_BUCKET)
-            .remove([transfer.r2_key])
-            .catch(() => {});
+            .list(transfer.r2_key, { limit: 100 });
+          const paths = (listed ?? []).map((item) => `${transfer.r2_key}/${item.name}`);
+          if (paths.length > 0) {
+            await supabase.storage
+              .from(SUPABASE_STORAGE_BUCKET)
+              .remove(paths)
+              .catch(() => {});
+          }
         } else {
           const r2 = getR2Client();
           const bucket = getR2BucketName();
@@ -151,10 +157,16 @@ Deno.serve(async (req: Request) => {
         }
       }
     } else if (transfer.r2_key && transfer.r2_upload_id === SUPABASE_STORAGE_UPLOAD_ID) {
-      await supabase.storage
+      const { data: listed } = await supabase.storage
         .from(SUPABASE_STORAGE_BUCKET)
-        .remove([transfer.r2_key])
-        .catch(() => {});
+        .list(transfer.r2_key, { limit: 100 });
+      const paths = (listed ?? []).map((item) => `${transfer.r2_key}/${item.name}`);
+      if (paths.length > 0) {
+        await supabase.storage
+          .from(SUPABASE_STORAGE_BUCKET)
+          .remove(paths)
+          .catch(() => {});
+      }
     }
 
     const { error: resetError } = await supabase

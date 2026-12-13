@@ -11,6 +11,7 @@ import type { TransferProgress } from './webrtc';
 interface R2DownloadUrlResponse {
   url?: string;
   signedUrl?: string;
+  urls?: string[];
   download_secret: string;
 }
 
@@ -66,23 +67,20 @@ export async function downloadFileFromCloud(params: {
 }): Promise<void> {
   const { transferId, totalBytes, encryptionKey, writer, onProgress, signal } = params;
 
-  const { url, signedUrl, download_secret } = await invokeEdgeFunction<R2DownloadUrlResponse>(
-    'r2-download-url',
-    { transfer_id: transferId },
-    signal
-  );
+  const { url, signedUrl, urls, download_secret } =
+    await invokeEdgeFunction<R2DownloadUrlResponse>(
+      'r2-download-url',
+      { transfer_id: transferId },
+      signal
+    );
 
-  const downloadUrl = url ?? signedUrl;
-  if (!downloadUrl || !download_secret) {
+  const singleUrl = url ?? signedUrl;
+  const downloadUrls = urls && urls.length > 0 ? urls : singleUrl ? [singleUrl] : [];
+
+  if (downloadUrls.length === 0 || !download_secret) {
     throw new Error('r2-download-url did not return a valid URL and download_secret.');
   }
 
-  const response = await fetch(downloadUrl, { signal });
-  if (!response.ok || !response.body) {
-    throw new Error(`Cloud download failed with status ${response.status}`);
-  }
-
-  const reader = response.body.getReader();
   const buffer = new RollingByteBuffer();
   const startedAt = performance.now();
 
@@ -90,52 +88,62 @@ export async function downloadFileFromCloud(params: {
   let bytesWritten = 0;
 
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value) {
-        buffer.append(value);
+    for (const partUrl of downloadUrls) {
+      const response = await fetch(partUrl, { signal });
+      if (!response.ok || !response.body) {
+        throw new Error(`Cloud download failed with status ${response.status}`);
       }
 
-      if (!baseIv && buffer.available >= STREAM_HEADER_BYTES) {
-        const headerBytes = buffer.consume(STREAM_HEADER_BYTES);
-        const header = decodeStreamHeader(headerBytes);
-        baseIv = header.baseIv;
-      }
+      const reader = response.body.getReader();
 
-      while (baseIv && buffer.available >= CHUNK_FRAME_HEADER_BYTES) {
-        const frameHeader = buffer.peek(CHUNK_FRAME_HEADER_BYTES);
-        const view = new DataView(
-          frameHeader.buffer,
-          frameHeader.byteOffset,
-          frameHeader.byteLength
-        );
-        const chunkIndex = view.getUint32(0, false);
-        const ciphertextLen = view.getUint32(4, false);
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buffer.append(value);
+        }
 
-        if (buffer.available < CHUNK_FRAME_HEADER_BYTES + ciphertextLen) {
+        if (!baseIv && buffer.available >= STREAM_HEADER_BYTES) {
+          const headerBytes = buffer.consume(STREAM_HEADER_BYTES);
+          const header = decodeStreamHeader(headerBytes);
+          baseIv = header.baseIv;
+        }
+
+        while (baseIv && buffer.available >= CHUNK_FRAME_HEADER_BYTES) {
+          const frameHeader = buffer.peek(CHUNK_FRAME_HEADER_BYTES);
+          const view = new DataView(
+            frameHeader.buffer,
+            frameHeader.byteOffset,
+            frameHeader.byteLength
+          );
+          const chunkIndex = view.getUint32(0, false);
+          const ciphertextLen = view.getUint32(4, false);
+
+          if (buffer.available < CHUNK_FRAME_HEADER_BYTES + ciphertextLen) {
+            break;
+          }
+
+          buffer.consume(CHUNK_FRAME_HEADER_BYTES);
+          const ciphertext = buffer.consume(ciphertextLen);
+          const plaintext = await decryptChunk(encryptionKey, baseIv, chunkIndex, ciphertext);
+          await writer.write(plaintext);
+
+          bytesWritten += plaintext.byteLength;
+          const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
+          onProgress({
+            bytesTransferred: bytesWritten,
+            totalBytes,
+            speedBytesPerSec: bytesWritten / elapsedSec,
+          });
+        }
+
+        if (done) {
           break;
         }
-
-        buffer.consume(CHUNK_FRAME_HEADER_BYTES);
-        const ciphertext = buffer.consume(ciphertextLen);
-        const plaintext = await decryptChunk(encryptionKey, baseIv, chunkIndex, ciphertext);
-        await writer.write(plaintext);
-
-        bytesWritten += plaintext.byteLength;
-        const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
-        onProgress({
-          bytesTransferred: bytesWritten,
-          totalBytes,
-          speedBytesPerSec: bytesWritten / elapsedSec,
-        });
       }
+    }
 
-      if (done) {
-        if (!baseIv || buffer.available > 0) {
-          throw new Error('Cloud stream ended unexpectedly with incomplete encrypted frame.');
-        }
-        break;
-      }
+    if (!baseIv || buffer.available > 0) {
+      throw new Error('Cloud stream ended unexpectedly with incomplete encrypted frame.');
     }
 
     // Flush and close the disk stream BEFORE calling burn-after-download

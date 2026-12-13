@@ -64,16 +64,36 @@ Deno.serve(async (req: Request) => {
     }
 
     let url: string;
+    let urls: string[] | undefined;
     if (!isR2Configured()) {
-      const { data: signed, error: signErr } = await supabase.storage
+      const { data: listed, error: listErr } = await supabase.storage
         .from(SUPABASE_STORAGE_BUCKET)
-        .createSignedUrl(transfer.r2_key, DOWNLOAD_URL_EXPIRES_SECONDS);
+        .list(transfer.r2_key, {
+          limit: 100,
+          sortBy: { column: 'name', order: 'asc' },
+        });
 
-      if (signErr || !signed?.signedUrl) {
-        console.error('supabase storage signed download failed:', signErr?.message);
-        return errorResponse('Failed to sign Supabase Storage download URL', 502);
+      if (listErr || !listed || listed.length === 0) {
+        console.error('supabase storage list failed:', listErr?.message);
+        return errorResponse('Failed to locate cloud storage parts', 502);
       }
-      url = signed.signedUrl;
+
+      const partPaths = listed
+        .filter((item) => item.name.endsWith('.enc'))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((item) => `${transfer.r2_key}/${item.name}`);
+
+      const { data: signedList, error: signErr } = await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .createSignedUrls(partPaths, DOWNLOAD_URL_EXPIRES_SECONDS);
+
+      if (signErr || !signedList || signedList.length === 0) {
+        console.error('supabase storage signed download failed:', signErr?.message);
+        return errorResponse('Failed to sign Supabase Storage download URLs', 502);
+      }
+
+      urls = signedList.map((entry) => entry.signedUrl);
+      url = urls[0];
     } else {
       const r2 = getR2Client();
       const bucket = getR2BucketName();
@@ -88,6 +108,7 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({
       url,
+      ...(urls ? { urls } : {}),
       file_name: transfer.file_name,
       file_size: transfer.file_size,
       mime_type: transfer.mime_type,

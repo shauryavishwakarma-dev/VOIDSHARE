@@ -80,14 +80,13 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const storageKey = `transfers/${transferId}/${crypto.randomUUID()}.enc`;
-
     if (!isR2Configured()) {
+      const folderPrefix = `transfers/${transferId}/${crypto.randomUUID()}`;
       const { error: updateError } = await supabase
         .from('transfers')
         .update({
           mode: 'cloud_uploading',
-          r2_key: storageKey,
+          r2_key: folderPrefix,
           r2_upload_id: SUPABASE_STORAGE_UPLOAD_ID,
         })
         .eq('id', transferId);
@@ -99,10 +98,12 @@ Deno.serve(async (req: Request) => {
 
       return jsonResponse({
         upload_id: SUPABASE_STORAGE_UPLOAD_ID,
-        r2_key: storageKey,
+        r2_key: folderPrefix,
         part_size: SUPABASE_STORAGE_PART_SIZE_BYTES,
       });
     }
+
+    const storageKey = `transfers/${transferId}/${crypto.randomUUID()}.enc`;
 
     const r2 = getR2Client();
     const bucket = getR2BucketName();
