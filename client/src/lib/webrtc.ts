@@ -75,7 +75,11 @@ export function getIceServers(): RTCIceServer[] {
   const turnCredential = (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
 
   if (turnUrl) {
-    const turnServer: RTCIceServer = { urls: turnUrl };
+    const urls = turnUrl
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    const turnServer: RTCIceServer = { urls: urls.length === 1 ? urls[0] : urls };
     if (turnUsername) turnServer.username = turnUsername;
     if (turnCredential) turnServer.credential = turnCredential;
     servers.push(turnServer);
