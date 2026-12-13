@@ -66,6 +66,8 @@ export function getIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ];
 
   const turnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
@@ -243,8 +245,20 @@ export function createP2PSenderSession(params: {
     dc.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
 
     let completed = false;
+    let opened = false;
+    const connectTimer = setTimeout(() => {
+      if (!opened && !completed && !destroyed) {
+        onStatusChange(
+          'error',
+          'WebRTC connection timed out (NAT/firewall may block direct P2P). Use Save to Cloud or configure TURN.'
+        );
+        cleanupPeer();
+      }
+    }, 15_000);
 
     dc.onopen = () => {
+      opened = true;
+      clearTimeout(connectTimer);
       streamFileToDataChannel(dc, abortController.signal).catch((err) => {
         if (destroyed || (err instanceof DOMException && err.name === 'AbortError')) return;
         onStatusChange('error', err instanceof Error ? err.message : 'P2P send failed.');
@@ -292,13 +306,27 @@ export function createP2PSenderSession(params: {
       }
     };
 
+    peerConn.oniceconnectionstatechange = () => {
+      if (!completed && !destroyed && peerConn.iceConnectionState === 'failed') {
+        clearTimeout(connectTimer);
+        onStatusChange(
+          'error',
+          'ICE failed (NAT/firewall blocked direct P2P). Use Save to Cloud or configure TURN.'
+        );
+      }
+    };
+
     const offer = await peerConn.createOffer();
     await peerConn.setLocalDescription(offer);
 
+    const localSdp = peerConn.localDescription;
     await channel.send({
       type: 'broadcast',
       event: 'sdp-offer',
-      payload: { peerId, sdp: peerConn.localDescription },
+      payload: {
+        peerId,
+        sdp: localSdp ? { type: localSdp.type, sdp: localSdp.sdp } : offer,
+      },
     });
   };
 
@@ -451,10 +479,23 @@ export function createP2PReceiverChannel(params: {
         const pc = new RTCPeerConnection({ iceServers: getIceServers() });
         const pendingCandidates: RTCIceCandidateInit[] = [];
         let settled = false;
+        let dataChannelOpened = false;
+
+        const connectTimeout = setTimeout(() => {
+          if (!dataChannelOpened && !settled) {
+            void writer.abort();
+            finish(
+              new P2PDisconnectedError(
+                'WebRTC connection timed out (NAT/firewall blocked direct P2P). Ask sender to click "Save to Cloud" or configure TURN.'
+              )
+            );
+          }
+        }, 15_000);
 
         const finish = (err?: unknown) => {
           if (settled) return;
           settled = true;
+          clearTimeout(connectTimeout);
           onOfferHandler = null;
           onIceHandler = null;
           onModeSwitchedInternal = null;
@@ -502,6 +543,17 @@ export function createP2PReceiverChannel(params: {
           }
         };
 
+        pc.oniceconnectionstatechange = () => {
+          if (pc.iceConnectionState === 'failed') {
+            void writer.abort();
+            finish(
+              new P2PDisconnectedError(
+                'ICE failed (NAT/firewall blocked direct P2P). Ask sender to click "Save to Cloud".'
+              )
+            );
+          }
+        };
+
         onIceHandler = async (candidate) => {
           if (pc.remoteDescription) {
             await pc.addIceCandidate(new RTCIceCandidate(candidate));
@@ -519,14 +571,20 @@ export function createP2PReceiverChannel(params: {
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
+          const localSdp = pc.localDescription;
           await channel.send({
             type: 'broadcast',
             event: 'sdp-answer',
-            payload: { peerId, sdp: pc.localDescription },
+            payload: {
+              peerId,
+              sdp: localSdp ? { type: localSdp.type, sdp: localSdp.sdp } : answer,
+            },
           });
         };
 
         pc.ondatachannel = (event) => {
+          dataChannelOpened = true;
+          clearTimeout(connectTimeout);
           const dc = event.channel;
           dc.binaryType = 'arraybuffer';
 

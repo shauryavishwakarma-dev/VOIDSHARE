@@ -239,7 +239,8 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       if (err instanceof P2PDisconnectedError) {
         setPhase('ready');
         setErrorMessage(
-          'Peer connection dropped mid-transfer. Retry when sender is online or wait for Cloud Fallback.'
+          err.message ||
+            'Peer connection dropped mid-transfer. Retry when sender is online or wait for Cloud Fallback.'
         );
         return;
       }
@@ -397,7 +398,9 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
                 <span className="font-mono text-xs uppercase tracking-wider text-white">
                   {mode === 'cloud_ready'
                     ? 'STREAMING & DECRYPTING FROM CLOUD'
-                    : 'STREAMING & DECRYPTING P2P'}
+                    : progress.bytesTransferred === 0
+                      ? 'NEGOTIATING WEBRTC P2P...'
+                      : 'STREAMING & DECRYPTING P2P'}
                 </span>
                 <span className="font-mono text-xs text-white">{pct.toFixed(1)}%</span>
               </div>
