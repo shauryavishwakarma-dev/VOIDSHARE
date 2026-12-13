@@ -31,6 +31,7 @@ import {
   ModeSwitchedError,
   P2PDisconnectedError,
   createP2PReceiverChannel,
+  type P2PConnectionType,
   type P2PFailureReason,
   type P2PReceiverChannel,
   type TransferProgress,
@@ -61,6 +62,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
   const [senderOnline, setSenderOnline] = useState(false);
 
   const [progress, setProgress] = useState<TransferProgress | null>(null);
+  const [connectionType, setConnectionType] = useState<P2PConnectionType | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [p2pFailureReason, setP2pFailureReason] = useState<P2PFailureReason | null>(null);
   const [fallbackRequested, setFallbackRequested] = useState(false);
@@ -262,6 +264,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       await channel.startDownload({
         encryptionKey,
         writer,
+        onConnectionTypeChange: setConnectionType,
         onProgress: setProgress,
         signal: abortController.signal,
       });
@@ -382,12 +385,22 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
             {mode === 'cloud_ready' ? (
               <>
                 <Cloud className="h-3 w-3" />
-                FALLBACK READY
+                CLOUD FALLBACK
               </>
             ) : isDisconnectedState ? (
               <>
                 <WifiOff className="h-3 w-3" />
                 DISCONNECTED
+              </>
+            ) : connectionType === 'turn_relay' ? (
+              <>
+                <Radio className="h-3 w-3" />
+                TURN RELAY
+              </>
+            ) : connectionType === 'direct_p2p' ? (
+              <>
+                <Radio className="h-3 w-3" />
+                DIRECT P2P
               </>
             ) : (
               <>

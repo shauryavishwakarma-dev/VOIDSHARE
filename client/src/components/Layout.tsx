@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExternalLink, HelpCircle, Lock, X } from 'lucide-react';
 
 const GITHUB_REPO_URL =
@@ -13,16 +13,46 @@ interface LayoutProps {
 
 export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProps) {
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!howItWorksOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setHowItWorksOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    if (howItWorksOpen) {
+      wasOpenRef.current = true;
+      const modalEl = modalRef.current;
+      const focusableSelector =
+        'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+
+      const focusables = modalEl
+        ? Array.from(modalEl.querySelectorAll<HTMLElement>(focusableSelector))
+        : [];
+      focusables[0]?.focus();
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          setHowItWorksOpen(false);
+          return;
+        }
+        if (e.key === 'Tab' && focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      };
+
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      triggerRef.current?.focus();
+    }
   }, [howItWorksOpen]);
 
   return (
@@ -77,6 +107,7 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
       <footer className="border-t border-[#262626] bg-[#0A0A0A]">
         <div className="max-w-2xl mx-auto px-5 h-11 flex items-center justify-between font-mono text-[11px] text-[#A3A3A3]">
           <button
+            ref={triggerRef}
             type="button"
             onClick={() => setHowItWorksOpen(true)}
             className="inline-flex items-center gap-1.5 hover:text-white transition-colors"
@@ -107,7 +138,10 @@ export function Layout({ children, showNewTransfer, onNavigateHome }: LayoutProp
             if (e.target === e.currentTarget) setHowItWorksOpen(false);
           }}
         >
-          <div className="w-full max-w-lg border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]">
+          <div
+            ref={modalRef}
+            className="w-full max-w-lg border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]"
+          >
             <div className="px-5 py-4 flex items-center justify-between">
               <h2
                 id="how-it-works-title"

@@ -15,6 +15,8 @@ export const BUFFER_HIGH_WATERMARK = 1024 * 1024; // 1 MB
 const CONNECT_TIMEOUT_MS = 12_000;
 const DISCONNECT_GRACE_MS = 6_000;
 
+export type P2PConnectionType = 'direct_p2p' | 'turn_relay';
+
 export type P2PFailureReason =
   | 'timeout'
   | 'nat_blocked'
@@ -115,6 +117,45 @@ function createPeerConnection(): RTCPeerConnection {
   return pc;
 }
 
+async function detectConnectionType(pc: RTCPeerConnection): Promise<P2PConnectionType> {
+  try {
+    const stats = await pc.getStats();
+    let activePair: { localCandidateId?: string; remoteCandidateId?: string } | null = null;
+    const candidates = new Map<string, string>();
+
+    stats.forEach((report) => {
+      if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+        const candidateType = (report as { candidateType?: string }).candidateType;
+        if (candidateType) {
+          candidates.set(report.id, candidateType);
+        }
+      } else if (report.type === 'candidate-pair') {
+        const pair = report as {
+          state?: string;
+          nominated?: boolean;
+          localCandidateId?: string;
+          remoteCandidateId?: string;
+        };
+        if (pair.state === 'succeeded' && (pair.nominated || !activePair)) {
+          activePair = pair;
+        }
+      }
+    });
+
+    if (activePair) {
+      const pair = activePair as { localCandidateId?: string; remoteCandidateId?: string };
+      const localType = pair.localCandidateId ? candidates.get(pair.localCandidateId) : undefined;
+      const remoteType = pair.remoteCandidateId ? candidates.get(pair.remoteCandidateId) : undefined;
+      if (localType === 'relay' || remoteType === 'relay') {
+        return 'turn_relay';
+      }
+    }
+  } catch {
+    // fallback to direct_p2p if getStats is unavailable
+  }
+  return 'direct_p2p';
+}
+
 function waitForBufferedAmountLow(
   dc: RTCDataChannel,
   signal: AbortSignal
@@ -176,6 +217,7 @@ export function createP2PSenderSession(params: {
   file: File;
   encryptionKey: CryptoKey;
   onStatusChange: (status: SenderConnectionStatus, detail?: string) => void;
+  onConnectionTypeChange?: (type: P2PConnectionType) => void;
   onProgress: (progress: TransferProgress) => void;
   onComplete: () => void;
   onCloudFallbackRequested?: () => void;
@@ -185,6 +227,7 @@ export function createP2PSenderSession(params: {
     file,
     encryptionKey,
     onStatusChange,
+    onConnectionTypeChange,
     onProgress,
     onComplete,
     onCloudFallbackRequested,
@@ -327,6 +370,9 @@ export function createP2PSenderSession(params: {
       opened = true;
       clearTimeout(connectTimer);
       clearDisconnectTimer();
+      void detectConnectionType(peerConn).then((type) => {
+        if (!destroyed) onConnectionTypeChange?.(type);
+      });
       streamFileToDataChannel(dc, abortController.signal).catch((err) => {
         if (destroyed || (err instanceof DOMException && err.name === 'AbortError')) return;
         onStatusChange('error', err instanceof Error ? err.message : 'P2P send failed.');
@@ -470,6 +516,7 @@ export interface P2PReceiverChannel {
   startDownload(params: {
     encryptionKey: CryptoKey;
     writer: DiskFileWriter;
+    onConnectionTypeChange?: (type: P2PConnectionType) => void;
     onProgress: (progress: TransferProgress) => void;
     signal?: AbortSignal;
   }): Promise<void>;
@@ -558,7 +605,7 @@ export function createP2PReceiverChannel(params: {
       });
     },
 
-    startDownload({ encryptionKey, writer, onProgress, signal }) {
+    startDownload({ encryptionKey, writer, onConnectionTypeChange, onProgress, signal }) {
       return new Promise<void>((resolve, reject) => {
         if (switchedMode === 'cloud_ready') {
           reject(new ModeSwitchedError('cloud_ready'));
@@ -717,6 +764,9 @@ export function createP2PReceiverChannel(params: {
           dataChannelOpened = true;
           clearTimeout(connectTimeout);
           clearDisconnectTimer();
+          void detectConnectionType(pc).then((type) => {
+            if (!settled) onConnectionTypeChange?.(type);
+          });
           const dc = event.channel;
           dc.binaryType = 'arraybuffer';
 

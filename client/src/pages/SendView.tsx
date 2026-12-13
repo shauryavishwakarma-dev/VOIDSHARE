@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { abortCloudUpload, uploadFileToCloud } from '../lib/cloudFallback';
 import { exportKeyToBase64Url, generateEncryptionKey } from '../lib/crypto';
 import { formatBytes, formatEta, formatSpeed, shortHash } from '../lib/format';
@@ -22,6 +23,7 @@ import {
 import { acquireWakeLock } from '../lib/wakeLock';
 import {
   createP2PSenderSession,
+  type P2PConnectionType,
   type P2PSenderSession,
   type SenderConnectionStatus,
   type TransferProgress,
@@ -40,6 +42,7 @@ export function SendView({ onNavigate }: SendViewProps) {
   const cloudAbortRef = useRef<AbortController | null>(null);
   const cloudStateRef = useRef<CloudState>('idle');
   const wakeLockReleaseRef = useRef<(() => Promise<void>) | null>(null);
+  const dragDepthRef = useRef(0);
 
   const [isDragging, setIsDragging] = useState(false);
   const [isBundling, setIsBundling] = useState(false);
@@ -54,6 +57,7 @@ export function SendView({ onNavigate }: SendViewProps) {
   const [copied, setCopied] = useState(false);
 
   const [p2pStatus, setP2pStatus] = useState<SenderConnectionStatus>('waiting');
+  const [p2pConnectionType, setP2pConnectionType] = useState<P2PConnectionType | null>(null);
   const [p2pDetail, setP2pDetail] = useState<string | undefined>(undefined);
   const [p2pProgress, setP2pProgress] = useState<TransferProgress | null>(null);
 
@@ -140,114 +144,168 @@ export function SendView({ onNavigate }: SendViewProps) {
     []
   );
 
-  const handleFilesSelect = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList);
-    if (files.length === 0) return;
+  const handleFilesSelect = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
 
-    await teardownSession();
+      await teardownSession();
 
-    setShareUrl(null);
-    setTransferId(null);
-    setSenderSecret(null);
-    setEncryptionKey(null);
-    setInitError(null);
-    setCopied(false);
-    setP2pStatus('waiting');
-    setP2pDetail(undefined);
-    setP2pProgress(null);
-    updateCloudState('idle');
-    setCloudProgress(null);
-    setCloudError(null);
+      setShareUrl(null);
+      setTransferId(null);
+      setSenderSecret(null);
+      setEncryptionKey(null);
+      setInitError(null);
+      setCopied(false);
+      setP2pStatus('waiting');
+      setP2pConnectionType(null);
+      setP2pDetail(undefined);
+      setP2pProgress(null);
+      updateCloudState('idle');
+      setCloudProgress(null);
+      setCloudError(null);
 
-    if (!isSupabaseConfigured) {
-      setSelectedFile(files[0]);
-      setInitError(
-        'Missing Supabase configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.'
-      );
-      return;
-    }
-
-    let preparedFile: File;
-    try {
-      if (files.length > 1) {
-        setIsBundling(true);
-        preparedFile = await bundleFilesToZip(files);
-        setIsBundling(false);
-      } else {
-        preparedFile = files[0];
+      if (!isSupabaseConfigured) {
+        setSelectedFile(files[0]);
+        setInitError(
+          'Missing Supabase configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.'
+        );
+        return;
       }
-    } catch (err) {
-      setIsBundling(false);
-      setInitError(err instanceof Error ? err.message : 'Failed to bundle files.');
-      return;
-    }
 
-    setSelectedFile(preparedFile);
+      let preparedFile: File;
+      try {
+        if (files.length > 1) {
+          setIsBundling(true);
+          preparedFile = await bundleFilesToZip(files);
+          setIsBundling(false);
+        } else {
+          preparedFile = files[0];
+        }
+      } catch (err) {
+        setIsBundling(false);
+        setInitError(err instanceof Error ? err.message : 'Failed to bundle files.');
+        return;
+      }
 
-    try {
-      const key = await generateEncryptionKey();
-      const keyBase64Url = await exportKeyToBase64Url(key);
-      const { transferId: id, senderSecret: secret } = await createTransferRecord({
-        fileName: preparedFile.name,
-        fileSize: preparedFile.size,
-        mimeType: preparedFile.type,
-      });
+      setSelectedFile(preparedFile);
 
-      const url = `${window.location.origin}/d/${id}#k=${keyBase64Url}`;
+      try {
+        const key = await generateEncryptionKey();
+        const keyBase64Url = await exportKeyToBase64Url(key);
+        const { transferId: id, senderSecret: secret } = await createTransferRecord({
+          fileName: preparedFile.name,
+          fileSize: preparedFile.size,
+          mimeType: preparedFile.type,
+        });
 
-      setEncryptionKey(key);
-      setKeyFingerprint(shortHash(keyBase64Url, 6, 4));
-      setTransferId(id);
-      setSenderSecret(secret);
-      setShareUrl(url);
+        const url = `${window.location.origin}/d/${id}#k=${keyBase64Url}`;
 
-      const session = createP2PSenderSession({
-        transferId: id,
-        file: preparedFile,
-        encryptionKey: key,
-        onStatusChange: (status, detail) => {
-          setP2pStatus(status);
-          setP2pDetail(detail);
-          if (status === 'transferring') {
-            void acquireWakeLock().then((release) => {
-              wakeLockReleaseRef.current = release;
-            });
-          } else if (status === 'completed' || status === 'error') {
+        setEncryptionKey(key);
+        setKeyFingerprint(shortHash(keyBase64Url, 6, 4));
+        setTransferId(id);
+        setSenderSecret(secret);
+        setShareUrl(url);
+
+        const session = createP2PSenderSession({
+          transferId: id,
+          file: preparedFile,
+          encryptionKey: key,
+          onStatusChange: (status, detail) => {
+            setP2pStatus(status);
+            setP2pDetail(detail);
+            if (status === 'transferring') {
+              void acquireWakeLock().then((release) => {
+                wakeLockReleaseRef.current = release;
+              });
+            } else if (status === 'completed' || status === 'error') {
+              void releaseWakeLock();
+            }
+          },
+          onConnectionTypeChange: (type) => {
+            setP2pConnectionType(type);
+          },
+          onProgress: (progress) => {
+            setP2pProgress(progress);
+          },
+          onComplete: () => {
             void releaseWakeLock();
-          }
-        },
-        onProgress: (progress) => {
-          setP2pProgress(progress);
-        },
-        onComplete: () => {
-          void releaseWakeLock();
-          if (cloudStateRef.current === 'uploading') {
-            cloudAbortRef.current?.abort();
-            updateCloudState('aborted');
-            void abortCloudUpload({ transferId: id, senderSecret: secret }).catch(() => {});
-          }
-        },
-        onCloudFallbackRequested: () => {
-          if (
-            preparedFile.size <= MAX_CLOUD_BYTES &&
-            cloudStateRef.current === 'idle'
-          ) {
-            setP2pDetail('Direct P2P blocked — automatically uploading to Cloud Fallback...');
-            void startCloudUpload({
-              file: preparedFile,
-              transferId: id,
-              senderSecret: secret,
-              encryptionKey: key,
-            });
-          }
-        },
-      });
+            if (cloudStateRef.current === 'uploading') {
+              cloudAbortRef.current?.abort();
+              updateCloudState('aborted');
+              void abortCloudUpload({ transferId: id, senderSecret: secret }).catch(() => {});
+            }
+          },
+          onCloudFallbackRequested: () => {
+            if (
+              preparedFile.size <= MAX_CLOUD_BYTES &&
+              cloudStateRef.current === 'idle'
+            ) {
+              setP2pDetail('Direct P2P blocked — automatically uploading to Cloud Fallback...');
+              void startCloudUpload({
+                file: preparedFile,
+                transferId: id,
+                senderSecret: secret,
+                encryptionKey: key,
+              });
+            }
+          },
+        });
 
-      p2pSessionRef.current = session;
-    } catch (err) {
-      setInitError(err instanceof Error ? err.message : 'Failed to initialize transfer.');
-    }
-  };
+        p2pSessionRef.current = session;
+      } catch (err) {
+        setInitError(err instanceof Error ? err.message : 'Failed to initialize transfer.');
+      }
+    },
+    [releaseWakeLock, startCloudUpload, teardownSession]
+  );
+
+  // Global window drag-and-drop when on the file picker screen
+  useEffect(() => {
+    if (selectedFile) return;
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDragging(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDragging(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+      if (e.dataTransfer?.files?.length) {
+        void handleFilesSelect(e.dataTransfer.files);
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+
+    return () => {
+      dragDepthRef.current = 0;
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [selectedFile, handleFilesSelect]);
 
   const handleCopy = async () => {
     if (!shareUrl) return;
@@ -274,6 +332,7 @@ export function SendView({ onNavigate }: SendViewProps) {
     setSenderSecret(null);
     setEncryptionKey(null);
     setInitError(null);
+    setP2pConnectionType(null);
     setP2pProgress(null);
     updateCloudState('idle');
     setCloudProgress(null);
@@ -285,31 +344,49 @@ export function SendView({ onNavigate }: SendViewProps) {
 
   const handleOpenReceive = (e: React.FormEvent) => {
     e.preventDefault();
-    setReceiveError(null);
     const raw = receiveInput.trim();
-    if (!raw) return;
-
-    let targetPath: string | null = null;
-    try {
-      if (raw.startsWith('http://') || raw.startsWith('https://')) {
-        const parsed = new URL(raw);
-        if (/^\/d\/[^/]+/.test(parsed.pathname)) {
-          targetPath = `${parsed.pathname}${parsed.hash}`;
-        }
-      } else if (raw.startsWith('/d/')) {
-        targetPath = raw;
-      } else if (/^[A-Za-z0-9_-]{6,}(#k=.+)?$/.test(raw)) {
-        targetPath = `/d/${raw}`;
-      }
-    } catch {
-      // fall through to error
-    }
-
-    if (!targetPath) {
-      setReceiveError('Paste a valid VoidShare link (/d/...) or transfer code.');
+    if (!raw) {
+      setReceiveError('Paste a VoidShare link to open');
       return;
     }
 
+    let pathPart = '';
+    let hashPart = '';
+    try {
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        const parsed = new URL(raw);
+        pathPart = parsed.pathname;
+        hashPart = parsed.hash;
+      } else if (raw.startsWith('/d/')) {
+        const idx = raw.indexOf('#');
+        pathPart = idx >= 0 ? raw.slice(0, idx) : raw;
+        hashPart = idx >= 0 ? raw.slice(idx) : '';
+      } else if (/^[A-Za-z0-9_-]{6,}(#.*)?$/.test(raw)) {
+        const idx = raw.indexOf('#');
+        const id = idx >= 0 ? raw.slice(0, idx) : raw;
+        pathPart = `/d/${id}`;
+        hashPart = idx >= 0 ? raw.slice(idx) : '';
+      }
+    } catch {
+      setReceiveError('Paste a valid VoidShare link (including #k=...)');
+      return;
+    }
+
+    if (!/^\/d\/[^/]+\/?$/.test(pathPart)) {
+      setReceiveError('Paste a valid VoidShare link (including #k=...)');
+      return;
+    }
+
+    const hashParams = new URLSearchParams(
+      hashPart.startsWith('#') ? hashPart.slice(1) : hashPart
+    );
+    const keyVal = hashParams.get('k');
+    if (!keyVal || keyVal.trim().length === 0) {
+      setReceiveError('Missing #k= decryption key — paste the full link from the sender');
+      return;
+    }
+
+    const targetPath = `${pathPart}${hashPart}`;
     if (onNavigate) {
       onNavigate(targetPath);
     } else {
@@ -330,8 +407,23 @@ export function SendView({ onNavigate }: SendViewProps) {
       )
     : 0;
 
+  const connectionBadgeLabel =
+    cloudState === 'saved' || cloudState === 'uploading'
+      ? 'CLOUD FALLBACK'
+      : p2pStatus === 'error'
+        ? 'DISCONNECTED'
+        : p2pConnectionType === 'turn_relay'
+          ? 'TURN RELAY'
+          : p2pConnectionType === 'direct_p2p'
+            ? 'DIRECT P2P'
+            : 'LIVE P2P';
+
   return (
     <div className="space-y-5">
+      {isDragging && !selectedFile && (
+        <div className="fixed inset-0 z-40 pointer-events-none border-2 border-white/80 bg-black/30" />
+      )}
+
       <div className="space-y-1.5">
         <h1 className="text-xl font-medium tracking-tight text-white">
           Direct encrypted transfer
@@ -353,18 +445,6 @@ export function SendView({ onNavigate }: SendViewProps) {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 fileInputRef.current?.click();
-              }
-            }}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setIsDragging(false);
-              if (e.dataTransfer.files?.length) {
-                void handleFilesSelect(e.dataTransfer.files);
               }
             }}
             className={`border border-dashed p-10 sm:p-12 text-center cursor-pointer transition-colors focus:outline-none focus:border-white ${
@@ -390,42 +470,48 @@ export function SendView({ onNavigate }: SendViewProps) {
             <p className="text-sm font-medium text-white">
               {isBundling
                 ? 'Bundling files into encrypted archive...'
-                : 'Drop files here, or click to select'}
+                : 'Drop files anywhere, or click to select'}
             </p>
             <p className="mt-1.5 font-mono text-xs text-[#A3A3A3]">
               UNLIMITED P2P STREAMING · CLOUD FALLBACK UP TO {formatBytes(MAX_CLOUD_BYTES, 0)}
             </p>
           </div>
 
-          <form
-            onSubmit={handleOpenReceive}
-            className="border border-[#262626] bg-[#0A0A0A] p-3 flex flex-col sm:flex-row sm:items-center gap-2.5"
-          >
-            <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3] shrink-0 px-1">
-              Receive
-            </span>
-            <input
-              type="text"
-              value={receiveInput}
-              onChange={(e) => {
-                setReceiveInput(e.target.value);
-                if (receiveError) setReceiveError(null);
-              }}
-              placeholder="Paste VoidShare link or transfer code..."
-              aria-label="Paste VoidShare link or transfer code"
-              className="flex-1 bg-black border border-[#262626] px-3 py-1.5 font-mono text-xs text-white placeholder:text-[#737373] focus:outline-none focus:border-white"
-            />
-            <button
-              type="submit"
-              className="px-3.5 py-1.5 border border-[#262626] bg-[#171717] hover:bg-white hover:text-black font-mono text-xs transition-colors inline-flex items-center justify-center gap-1.5 shrink-0"
+          <div className="space-y-1.5">
+            <form
+              onSubmit={handleOpenReceive}
+              className={`border bg-[#0A0A0A] p-3 flex flex-col sm:flex-row sm:items-center gap-2.5 transition-colors ${
+                receiveError ? 'border-white' : 'border-[#262626]'
+              }`}
             >
-              OPEN
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </form>
-          {receiveError && (
-            <p className="font-mono text-xs text-white px-1">{receiveError}</p>
-          )}
+              <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3] shrink-0 px-1">
+                Receive
+              </span>
+              <input
+                type="text"
+                value={receiveInput}
+                onChange={(e) => {
+                  setReceiveInput(e.target.value);
+                  if (receiveError) setReceiveError(null);
+                }}
+                placeholder="Paste full VoidShare link (including #k=...)"
+                aria-label="Paste full VoidShare link (including #k=...)"
+                className="flex-1 bg-black border border-[#262626] px-3 py-1.5 font-mono text-xs text-white placeholder:text-[#737373] focus:outline-none focus:border-white"
+              />
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 border border-[#262626] bg-[#171717] hover:bg-white hover:text-black font-mono text-xs transition-colors inline-flex items-center justify-center gap-1.5 shrink-0"
+              >
+                OPEN
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </form>
+            {receiveError && (
+              <p className="font-mono text-xs text-white px-1" role="alert">
+                {receiveError}
+              </p>
+            )}
+          </div>
         </div>
       ) : (
         <div className="border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]">
@@ -443,15 +529,20 @@ export function SendView({ onNavigate }: SendViewProps) {
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleReset()}
-              className="p-1.5 text-[#A3A3A3] hover:text-white border border-transparent hover:border-[#262626] transition-colors"
-              title="Cancel transfer"
-              aria-label="Cancel transfer"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="px-2.5 py-1 border border-[#262626] bg-black font-mono text-[11px] tracking-wider text-white">
+                {connectionBadgeLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleReset()}
+                className="p-1.5 text-[#A3A3A3] hover:text-white border border-transparent hover:border-[#262626] transition-colors"
+                title="Cancel transfer"
+                aria-label="Cancel transfer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           {initError && (
@@ -462,41 +553,56 @@ export function SendView({ onNavigate }: SendViewProps) {
           )}
 
           {shareUrl && (
-            <div className="p-5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3]">
-                  Shareable E2EE Link
-                </span>
-                <span className="font-mono text-[11px] text-[#A3A3A3]">
-                  #k= stays in browser
-                </span>
+            <div className="p-5 flex flex-col sm:flex-row sm:items-center gap-4">
+              <div className="flex-1 min-w-0 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3]">
+                    Shareable E2EE Link
+                  </span>
+                  <span className="font-mono text-[11px] text-[#A3A3A3]">
+                    #k= stays in browser
+                  </span>
+                </div>
+                <div className="flex items-stretch gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={shareUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                    aria-label="Shareable E2EE link"
+                    className="flex-1 min-w-0 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white focus:outline-none focus:border-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy()}
+                    className="px-4 py-2 bg-white text-black font-mono text-xs font-medium hover:bg-[#E5E5E5] transition-colors inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        COPIED
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        COPY LINK
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
-              <div className="flex items-stretch gap-2">
-                <input
-                  type="text"
-                  readOnly
+
+              <div
+                className="shrink-0 self-start sm:self-center border border-[#262626] bg-black p-2"
+                title="Scan on mobile to download"
+              >
+                <QRCodeSVG
                   value={shareUrl}
-                  onFocus={(e) => e.currentTarget.select()}
-                  aria-label="Shareable E2EE link"
-                  className="flex-1 min-w-0 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white focus:outline-none focus:border-white"
+                  size={84}
+                  bgColor="#000000"
+                  fgColor="#FFFFFF"
+                  level="M"
                 />
-                <button
-                  type="button"
-                  onClick={() => void handleCopy()}
-                  className="px-4 py-2 bg-white text-black font-mono text-xs font-medium hover:bg-[#E5E5E5] transition-colors inline-flex items-center gap-1.5 shrink-0"
-                >
-                  {copied ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" />
-                      COPIED
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      COPY
-                    </>
-                  )}
-                </button>
               </div>
             </div>
           )}
@@ -513,12 +619,12 @@ export function SendView({ onNavigate }: SendViewProps) {
                     }`}
                   />
                   <span className="font-mono text-xs uppercase tracking-wider text-white">
-                    {p2pStatus === 'waiting' && 'LIVE P2P // WAITING FOR PEER'}
-                    {p2pStatus === 'peer_detected' && 'LIVE P2P // PEER DETECTED'}
-                    {p2pStatus === 'connecting' && 'LIVE P2P // NEGOTIATING WEBRTC'}
-                    {p2pStatus === 'transferring' && 'LIVE P2P // STREAMING'}
-                    {p2pStatus === 'completed' && 'LIVE P2P // TRANSFER COMPLETE'}
-                    {p2pStatus === 'error' && 'LIVE P2P // DISCONNECTED'}
+                    {p2pStatus === 'waiting' && 'WAITING FOR PEER'}
+                    {p2pStatus === 'peer_detected' && 'PEER DETECTED'}
+                    {p2pStatus === 'connecting' && 'NEGOTIATING WEBRTC'}
+                    {p2pStatus === 'transferring' && `${connectionBadgeLabel} // STREAMING`}
+                    {p2pStatus === 'completed' && `${connectionBadgeLabel} // TRANSFER COMPLETE`}
+                    {p2pStatus === 'error' && 'DISCONNECTED'}
                   </span>
                 </div>
                 {p2pProgress && (
@@ -613,7 +719,16 @@ export function SendView({ onNavigate }: SendViewProps) {
                       {formatBytes(cloudProgress.bytesTransferred)} /{' '}
                       {formatBytes(cloudProgress.totalBytes)}
                     </span>
-                    <span>{formatSpeed(cloudProgress.speedBytesPerSec)}</span>
+                    <div className="flex items-center gap-4">
+                      <span>{formatSpeed(cloudProgress.speedBytesPerSec)}</span>
+                      <span>
+                        ETA{' '}
+                        {formatEta(
+                          cloudProgress.totalBytes - cloudProgress.bytesTransferred,
+                          cloudProgress.speedBytesPerSec
+                        )}
+                      </span>
+                    </div>
                   </div>
                 </div>
               )}
