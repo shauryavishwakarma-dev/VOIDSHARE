@@ -1,0 +1,153 @@
+import {
+  CHUNK_FRAME_HEADER_BYTES,
+  STREAM_HEADER_BYTES,
+  decodeStreamHeader,
+  decryptChunk,
+} from './crypto';
+import type { DiskFileWriter } from './fileWriter';
+import { invokeEdgeFunction } from './supabase';
+import type { TransferProgress } from './webrtc';
+
+interface R2DownloadUrlResponse {
+  url?: string;
+  signedUrl?: string;
+  download_secret: string;
+}
+
+class RollingByteBuffer {
+  private buf = new Uint8Array(0);
+  private offset = 0;
+
+  get available(): number {
+    return this.buf.byteLength - this.offset;
+  }
+
+  append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    const remaining = this.available;
+    const next = new Uint8Array(remaining + chunk.byteLength);
+    if (remaining > 0) {
+      next.set(this.buf.subarray(this.offset), 0);
+    }
+    next.set(chunk, remaining);
+    this.buf = next;
+    this.offset = 0;
+  }
+
+  peek(length: number): Uint8Array {
+    return this.buf.subarray(this.offset, this.offset + length);
+  }
+
+  consume(length: number): Uint8Array<ArrayBuffer> {
+    const out = new Uint8Array(length);
+    out.set(this.buf.subarray(this.offset, this.offset + length));
+    this.offset += length;
+    if (this.offset === this.buf.byteLength) {
+      this.buf = new Uint8Array(0);
+      this.offset = 0;
+    } else if (this.offset > 256 * 1024) {
+      const remaining = this.available;
+      const compacted = new Uint8Array(remaining);
+      compacted.set(this.buf.subarray(this.offset));
+      this.buf = compacted;
+      this.offset = 0;
+    }
+    return out;
+  }
+}
+
+export async function downloadFileFromCloud(params: {
+  transferId: string;
+  totalBytes: number;
+  encryptionKey: CryptoKey;
+  writer: DiskFileWriter;
+  onProgress: (progress: TransferProgress) => void;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { transferId, totalBytes, encryptionKey, writer, onProgress, signal } = params;
+
+  const { url, signedUrl, download_secret } = await invokeEdgeFunction<R2DownloadUrlResponse>(
+    'r2-download-url',
+    { transfer_id: transferId },
+    signal
+  );
+
+  const downloadUrl = url ?? signedUrl;
+  if (!downloadUrl || !download_secret) {
+    throw new Error('r2-download-url did not return a valid URL and download_secret.');
+  }
+
+  const response = await fetch(downloadUrl, { signal });
+  if (!response.ok || !response.body) {
+    throw new Error(`Cloud download failed with status ${response.status}`);
+  }
+
+  const reader = response.body.getReader();
+  const buffer = new RollingByteBuffer();
+  const startedAt = performance.now();
+
+  let baseIv: Uint8Array<ArrayBuffer> | null = null;
+  let bytesWritten = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer.append(value);
+      }
+
+      if (!baseIv && buffer.available >= STREAM_HEADER_BYTES) {
+        const headerBytes = buffer.consume(STREAM_HEADER_BYTES);
+        const header = decodeStreamHeader(headerBytes);
+        baseIv = header.baseIv;
+      }
+
+      while (baseIv && buffer.available >= CHUNK_FRAME_HEADER_BYTES) {
+        const frameHeader = buffer.peek(CHUNK_FRAME_HEADER_BYTES);
+        const view = new DataView(
+          frameHeader.buffer,
+          frameHeader.byteOffset,
+          frameHeader.byteLength
+        );
+        const chunkIndex = view.getUint32(0, false);
+        const ciphertextLen = view.getUint32(4, false);
+
+        if (buffer.available < CHUNK_FRAME_HEADER_BYTES + ciphertextLen) {
+          break;
+        }
+
+        buffer.consume(CHUNK_FRAME_HEADER_BYTES);
+        const ciphertext = buffer.consume(ciphertextLen);
+        const plaintext = await decryptChunk(encryptionKey, baseIv, chunkIndex, ciphertext);
+        await writer.write(plaintext);
+
+        bytesWritten += plaintext.byteLength;
+        const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
+        onProgress({
+          bytesTransferred: bytesWritten,
+          totalBytes,
+          speedBytesPerSec: bytesWritten / elapsedSec,
+        });
+      }
+
+      if (done) {
+        if (!baseIv || buffer.available > 0) {
+          throw new Error('Cloud stream ended unexpectedly with incomplete encrypted frame.');
+        }
+        break;
+      }
+    }
+
+    // Flush and close the disk stream BEFORE calling burn-after-download
+    await writer.close();
+  } catch (err) {
+    await writer.abort().catch(() => {});
+    throw err;
+  }
+
+  await invokeEdgeFunction('complete-transfer', {
+    transfer_id: transferId,
+    download_secret,
+    action: 'downloaded',
+  });
+}
