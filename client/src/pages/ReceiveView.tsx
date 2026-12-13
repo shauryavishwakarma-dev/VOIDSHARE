@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,7 +6,9 @@ import {
   Download,
   File as FileIcon,
   Radio,
+  RefreshCw,
   Trash2,
+  WifiOff,
 } from 'lucide-react';
 import { downloadFileFromCloud } from '../lib/cloudDownload';
 import { importKeyFromBase64Url, parseHashKey } from '../lib/crypto';
@@ -18,15 +20,18 @@ import {
 } from '../lib/fileWriter';
 import { formatBytes, formatEta, formatSpeed, shortHash } from '../lib/format';
 import {
+  MAX_CLOUD_BYTES,
   fetchPublicTransfer,
   isSupabaseConfigured,
   type PublicTransfer,
   type TransferMode,
 } from '../lib/supabase';
+import { acquireWakeLock } from '../lib/wakeLock';
 import {
   ModeSwitchedError,
   P2PDisconnectedError,
   createP2PReceiverChannel,
+  type P2PFailureReason,
   type P2PReceiverChannel,
   type TransferProgress,
 } from '../lib/webrtc';
@@ -47,6 +52,7 @@ type DownloadPhase =
 export function ReceiveView({ transferId }: ReceiveViewProps) {
   const receiverChannelRef = useRef<P2PReceiverChannel | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const wakeLockReleaseRef = useRef<(() => Promise<void>) | null>(null);
 
   const [phase, setPhase] = useState<DownloadPhase>('loading');
   const [transfer, setTransfer] = useState<PublicTransfer | null>(null);
@@ -56,7 +62,16 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
 
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [p2pFailureReason, setP2pFailureReason] = useState<P2PFailureReason | null>(null);
+  const [fallbackRequested, setFallbackRequested] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const releaseWakeLock = useCallback(async () => {
+    if (wakeLockReleaseRef.current) {
+      await wakeLockReleaseRef.current();
+      wakeLockReleaseRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -64,6 +79,8 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
     const init = async () => {
       setPhase('loading');
       setErrorMessage(null);
+      setP2pFailureReason(null);
+      setFallbackRequested(false);
       setNotice(null);
 
       const rawKey = parseHashKey(window.location.hash);
@@ -121,13 +138,21 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           const channel = createP2PReceiverChannel({
             transferId,
             onSenderPresenceChange: (online) => {
-              if (!cancelled) setSenderOnline(online);
+              if (!cancelled) {
+                setSenderOnline(online);
+                if (online) {
+                  setP2pFailureReason((prev) => (prev === 'sender_offline' ? null : prev));
+                }
+              }
             },
             onModeSwitched: (newMode) => {
               if (!cancelled) {
                 setMode(newMode);
+                setP2pFailureReason(null);
+                setErrorMessage(null);
                 if (newMode === 'cloud_ready') {
-                  setNotice('Sender saved file to cloud. Ready for cloud download.');
+                  setFallbackRequested(false);
+                  setNotice('Cloud Fallback is ready. Click below to download & decrypt.');
                 }
               }
             },
@@ -149,16 +174,26 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
 
     return () => {
       cancelled = true;
+      void releaseWakeLock();
       abortControllerRef.current?.abort();
       void receiverChannelRef.current?.destroy();
       receiverChannelRef.current = null;
     };
-  }, [transferId]);
+  }, [transferId, releaseWakeLock]);
+
+  const handleRequestCloudFallback = async () => {
+    const channel = receiverChannelRef.current;
+    if (!channel || !senderOnline) return;
+    setFallbackRequested(true);
+    setNotice('Requested Cloud Fallback from sender. Waiting for encrypted upload...');
+    await channel.requestCloudFallback();
+  };
 
   const handleDownload = async () => {
     if (!transfer || !encryptionKey) return;
 
     setErrorMessage(null);
+    setP2pFailureReason(null);
     setNotice(null);
 
     let writer;
@@ -188,6 +223,8 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       speedBytesPerSec: 0,
     });
 
+    wakeLockReleaseRef.current = await acquireWakeLock();
+
     if (mode === 'cloud_ready') {
       try {
         await downloadFileFromCloud({
@@ -198,8 +235,10 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           onProgress: setProgress,
           signal: abortController.signal,
         });
+        await releaseWakeLock();
         setPhase('completed_cloud');
       } catch (err) {
+        await releaseWakeLock();
         if (err instanceof DOMException && err.name === 'AbortError') {
           setPhase('ready');
           return;
@@ -210,10 +249,10 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
       return;
     }
 
-    // Live P2P download
     const channel = receiverChannelRef.current;
     if (!channel) {
       await writer.abort();
+      await releaseWakeLock();
       setPhase('error');
       setErrorMessage('Signaling channel is not connected.');
       return;
@@ -226,22 +265,34 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
         onProgress: setProgress,
         signal: abortController.signal,
       });
+      await releaseWakeLock();
       setPhase('completed_p2p');
     } catch (err) {
+      await releaseWakeLock();
       if (err instanceof ModeSwitchedError && err.mode === 'cloud_ready') {
         setMode('cloud_ready');
         setPhase('ready');
-        setNotice(
-          'Sender switched to Cloud Fallback mid-transfer. Click Download to resume from R2.'
-        );
+        setP2pFailureReason(null);
+        setNotice('Sender switched to Cloud Fallback. Click below to download.');
         return;
       }
       if (err instanceof P2PDisconnectedError) {
         setPhase('ready');
-        setErrorMessage(
-          err.message ||
-            'Peer connection dropped mid-transfer. Retry when sender is online or wait for Cloud Fallback.'
-        );
+        setP2pFailureReason(err.reason);
+        setErrorMessage(err.message);
+
+        // Automatically request Cloud Fallback if eligible & sender is online
+        if (
+          transfer.file_size <= MAX_CLOUD_BYTES &&
+          channel.isSenderOnline() &&
+          (err.reason === 'timeout' || err.reason === 'nat_blocked')
+        ) {
+          setFallbackRequested(true);
+          setNotice(
+            'Direct P2P was blocked by NAT/firewall — automatically requesting Cloud Fallback from sender...'
+          );
+          void channel.requestCloudFallback();
+        }
         return;
       }
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -300,13 +351,20 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
 
   if (!transfer) return null;
 
+  const isDisconnectedState =
+    phase === 'error' || (mode !== 'cloud_ready' && p2pFailureReason !== null);
   const canDownload =
     phase === 'ready' && (mode === 'cloud_ready' || (mode === 'p2p' && senderOnline));
+  const canSwitchToCloud =
+    phase === 'ready' &&
+    mode !== 'cloud_ready' &&
+    senderOnline &&
+    transfer.file_size <= MAX_CLOUD_BYTES &&
+    p2pFailureReason !== null;
 
   return (
     <div className="space-y-4">
       <div className="border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]">
-        {/* Header */}
         <div className="p-5 flex items-start justify-between gap-4">
           <div className="flex items-start gap-3 min-w-0">
             <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center border border-[#262626] bg-black">
@@ -314,7 +372,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
             </div>
             <div className="min-w-0">
               <p className="text-sm font-medium text-white truncate">{transfer.file_name}</p>
-              <p className="mt-1 font-mono text-xs text-[#737373]">
+              <p className="mt-1 font-mono text-xs text-[#A3A3A3]">
                 {formatBytes(transfer.file_size)}
               </p>
             </div>
@@ -324,7 +382,12 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
             {mode === 'cloud_ready' ? (
               <>
                 <Cloud className="h-3 w-3" />
-                CLOUD FALLBACK
+                FALLBACK READY
+              </>
+            ) : isDisconnectedState ? (
+              <>
+                <WifiOff className="h-3 w-3" />
+                DISCONNECTED
               </>
             ) : (
               <>
@@ -335,7 +398,6 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           </span>
         </div>
 
-        {/* Browser fallback warning for >500 MB */}
         {showFallbackWarning && phase !== 'completed_p2p' && phase !== 'completed_cloud' && (
           <div className="p-4 bg-[#111111] flex items-start gap-3">
             <AlertTriangle className="h-4 w-4 text-white shrink-0 mt-0.5" />
@@ -346,7 +408,6 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           </div>
         )}
 
-        {/* Status / Action Body */}
         <div className="p-5 space-y-4">
           {notice && (
             <p className="font-mono text-xs text-white border border-[#262626] bg-black p-3">
@@ -363,33 +424,55 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
           {phase === 'ready' && mode !== 'cloud_ready' && !senderOnline && (
             <div className="border border-[#262626] bg-black p-4 space-y-1">
               <p className="font-mono text-xs text-white">
-                WAITING FOR SENDER TO COME ONLINE
+                {p2pFailureReason === 'sender_offline'
+                  ? 'SENDER DISCONNECTED'
+                  : 'WAITING FOR SENDER TO COME ONLINE'}
               </p>
-              <p className="text-xs text-[#737373]">
-                Keep this tab open. Download will unlock automatically when the sender reconnects
-                or saves the file to Cloud Fallback.
+              <p className="text-xs text-[#A3A3A3]">
+                {p2pFailureReason === 'sender_offline'
+                  ? 'Sender closed or left the tab. Ask them to keep the tab open or re-upload via Cloud Fallback.'
+                  : 'Keep this tab open. Download unlocks automatically when the sender reconnects or saves to Cloud Fallback.'}
               </p>
             </div>
           )}
 
           {phase === 'ready' && (
-            <button
-              type="button"
-              disabled={!canDownload}
-              onClick={() => void handleDownload()}
-              className={`w-full py-3 font-mono text-xs font-medium tracking-wider inline-flex items-center justify-center gap-2 transition-colors ${
-                canDownload
-                  ? 'bg-white text-black hover:bg-[#E5E5E5]'
-                  : 'bg-[#171717] text-[#525252] border border-[#262626] cursor-not-allowed'
-              }`}
-            >
-              <Download className="h-4 w-4" />
-              {mode === 'cloud_ready'
-                ? 'DOWNLOAD & DECRYPT FROM CLOUD'
-                : senderOnline
-                  ? 'START DIRECT P2P DOWNLOAD'
-                  : 'WAITING FOR SENDER...'}
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                disabled={!canDownload}
+                onClick={() => void handleDownload()}
+                className={`w-full py-3 font-mono text-xs font-medium tracking-wider inline-flex items-center justify-center gap-2 transition-colors ${
+                  canDownload
+                    ? 'bg-white text-black hover:bg-[#E5E5E5]'
+                    : 'bg-[#171717] text-[#737373] border border-[#262626] cursor-not-allowed'
+                }`}
+              >
+                {p2pFailureReason && mode !== 'cloud_ready' ? (
+                  <RefreshCw className="h-4 w-4" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+                {mode === 'cloud_ready'
+                  ? 'DOWNLOAD & DECRYPT FROM CLOUD'
+                  : !senderOnline
+                    ? 'WAITING FOR SENDER...'
+                    : p2pFailureReason
+                      ? 'RETRY P2P CONNECTION'
+                      : 'START DIRECT P2P DOWNLOAD'}
+              </button>
+
+              {canSwitchToCloud && !fallbackRequested && (
+                <button
+                  type="button"
+                  onClick={() => void handleRequestCloudFallback()}
+                  className="w-full py-2.5 font-mono text-xs border border-[#262626] bg-[#171717] text-white hover:bg-white hover:text-black transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <Cloud className="h-3.5 w-3.5" />
+                  SWITCH TO CLOUD FALLBACK
+                </button>
+              )}
+            </div>
           )}
 
           {phase === 'downloading' && progress && (
@@ -435,7 +518,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
                 <p className="text-xs font-medium text-white">
                   Download complete — verified and written directly to disk.
                 </p>
-                <p className="font-mono text-[11px] text-[#737373]">
+                <p className="font-mono text-[11px] text-[#A3A3A3]">
                   Transferred peer-to-peer with AES-256-GCM encryption.
                 </p>
               </div>
@@ -449,7 +532,7 @@ export function ReceiveView({ transferId }: ReceiveViewProps) {
                 <p className="text-xs font-medium text-white">
                   Download complete — file permanently erased from cloud
                 </p>
-                <p className="font-mono text-[11px] text-[#737373]">
+                <p className="font-mono text-[11px] text-[#A3A3A3]">
                   All bytes flushed to disk before burn-after-download confirmation.
                 </p>
               </div>

@@ -1,6 +1,5 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
-  CHUNK_SIZE,
   base64UrlDecode,
   base64UrlEncode,
   decryptChunk,
@@ -10,13 +9,24 @@ import {
 import type { DiskFileWriter } from './fileWriter';
 import { getSupabaseClient, type TransferMode } from './supabase';
 
+export const P2P_CHUNK_SIZE = 32 * 1024; // 32 KB for cross-browser mobile SCTP stability
 export const BUFFER_LOW_THRESHOLD = 256 * 1024; // 256 KB
 export const BUFFER_HIGH_WATERMARK = 1024 * 1024; // 1 MB
+const CONNECT_TIMEOUT_MS = 12_000;
+const DISCONNECT_GRACE_MS = 6_000;
+
+export type P2PFailureReason =
+  | 'timeout'
+  | 'nat_blocked'
+  | 'sender_offline'
+  | 'disconnected';
 
 export class P2PDisconnectedError extends Error {
-  constructor(message = 'Peer disconnected before transfer completed.') {
+  readonly reason: P2PFailureReason;
+  constructor(message: string, reason: P2PFailureReason = 'disconnected') {
     super(message);
     this.name = 'P2PDisconnectedError';
+    this.reason = reason;
   }
 }
 
@@ -88,6 +98,23 @@ export function getIceServers(): RTCIceServer[] {
   return servers;
 }
 
+function createPeerConnection(): RTCPeerConnection {
+  const pc = new RTCPeerConnection({
+    iceServers: getIceServers(),
+    iceTransportPolicy: 'all',
+  });
+  pc.onicecandidateerror = (event) => {
+    const errEvent = event as RTCPeerConnectionIceErrorEvent;
+    // Code 701 is normal STUN/TURN timeout on unused interfaces; log others cleanly
+    if (errEvent.errorCode && errEvent.errorCode !== 701) {
+      console.warn(
+        `[WebRTC ICE] ${errEvent.url || 'candidate'} (${errEvent.errorCode}): ${errEvent.errorText}`
+      );
+    }
+  };
+  return pc;
+}
+
 function waitForBufferedAmountLow(
   dc: RTCDataChannel,
   signal: AbortSignal
@@ -151,8 +178,17 @@ export function createP2PSenderSession(params: {
   onStatusChange: (status: SenderConnectionStatus, detail?: string) => void;
   onProgress: (progress: TransferProgress) => void;
   onComplete: () => void;
+  onCloudFallbackRequested?: () => void;
 }): P2PSenderSession {
-  const { transferId, file, encryptionKey, onStatusChange, onProgress, onComplete } = params;
+  const {
+    transferId,
+    file,
+    encryptionKey,
+    onStatusChange,
+    onProgress,
+    onComplete,
+    onCloudFallbackRequested,
+  } = params;
   const supabase = getSupabaseClient();
   const channel: RealtimeChannel = supabase.channel(`transfer:${transferId}`, {
     config: { broadcast: { self: false } },
@@ -162,16 +198,27 @@ export function createP2PSenderSession(params: {
   let activeAbort: AbortController | null = null;
   let activePeerId: string | null = null;
   let pendingCandidates: RTCIceCandidateInit[] = [];
+  let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
 
+  const clearDisconnectTimer = () => {
+    if (disconnectTimer) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+  };
+
   const cleanupPeer = () => {
+    clearDisconnectTimer();
     if (activeAbort) {
       activeAbort.abort();
       activeAbort = null;
     }
     if (pc) {
       pc.onicecandidate = null;
+      pc.onicecandidateerror = null;
       pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
       pc.close();
       pc = null;
     }
@@ -187,7 +234,7 @@ export function createP2PSenderSession(params: {
       type: 'meta',
       name: file.name,
       size: file.size,
-      chunkSize: CHUNK_SIZE,
+      chunkSize: P2P_CHUNK_SIZE,
       baseIv: base64UrlEncode(baseIv),
     };
     dc.send(JSON.stringify(meta));
@@ -206,7 +253,7 @@ export function createP2PSenderSession(params: {
         await waitForBufferedAmountLow(dc, signal);
       }
 
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
+      const end = Math.min(offset + P2P_CHUNK_SIZE, file.size);
       const slice = file.slice(offset, end);
       const buffer = await slice.arrayBuffer();
       const encrypted = await encryptChunk(encryptionKey, baseIv, chunkIndex, buffer);
@@ -232,6 +279,20 @@ export function createP2PSenderSession(params: {
     dc.send(JSON.stringify(eof));
   };
 
+  const sendOffer = async (peerConn: RTCPeerConnection, peerId: string, iceRestart = false) => {
+    const offer = await peerConn.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    await peerConn.setLocalDescription(offer);
+    const localSdp = peerConn.localDescription;
+    await channel.send({
+      type: 'broadcast',
+      event: 'sdp-offer',
+      payload: {
+        peerId,
+        sdp: localSdp ? { type: localSdp.type, sdp: localSdp.sdp } : offer,
+      },
+    });
+  };
+
   const handlePeerReady = async (peerId: string) => {
     if (destroyed) return;
     cleanupPeer();
@@ -241,7 +302,7 @@ export function createP2PSenderSession(params: {
     const abortController = new AbortController();
     activeAbort = abortController;
 
-    const peerConn = new RTCPeerConnection({ iceServers: getIceServers() });
+    const peerConn = createPeerConnection();
     pc = peerConn;
 
     const dc = peerConn.createDataChannel('file-transfer', { ordered: true });
@@ -250,19 +311,22 @@ export function createP2PSenderSession(params: {
 
     let completed = false;
     let opened = false;
+
     const connectTimer = setTimeout(() => {
       if (!opened && !completed && !destroyed) {
         onStatusChange(
           'error',
-          'WebRTC connection timed out (NAT/firewall may block direct P2P). Use Save to Cloud or configure TURN.'
+          'WebRTC connection timed out (NAT/firewall blocked direct P2P).'
         );
         cleanupPeer();
+        onCloudFallbackRequested?.();
       }
-    }, 15_000);
+    }, CONNECT_TIMEOUT_MS);
 
     dc.onopen = () => {
       opened = true;
       clearTimeout(connectTimer);
+      clearDisconnectTimer();
       streamFileToDataChannel(dc, abortController.signal).catch((err) => {
         if (destroyed || (err instanceof DOMException && err.name === 'AbortError')) return;
         onStatusChange('error', err instanceof Error ? err.message : 'P2P send failed.');
@@ -275,6 +339,7 @@ export function createP2PSenderSession(params: {
           const msg = JSON.parse(event.data) as ControlPacket;
           if (msg.type === 'ack-eof' && !completed) {
             completed = true;
+            clearDisconnectTimer();
             onStatusChange('completed');
             onComplete();
           }
@@ -285,6 +350,7 @@ export function createP2PSenderSession(params: {
     };
 
     dc.onclose = () => {
+      clearTimeout(connectTimer);
       if (!completed && !destroyed && !abortController.signal.aborted) {
         onStatusChange('waiting', 'Receiver disconnected. Waiting for peer...');
       }
@@ -300,38 +366,39 @@ export function createP2PSenderSession(params: {
       }
     };
 
-    peerConn.onconnectionstatechange = () => {
-      if (
-        !completed &&
-        !destroyed &&
-        (peerConn.connectionState === 'failed' || peerConn.connectionState === 'disconnected')
-      ) {
-        onStatusChange('waiting', 'Connection interrupted. Waiting for peer...');
-      }
-    };
-
     peerConn.oniceconnectionstatechange = () => {
-      if (!completed && !destroyed && peerConn.iceConnectionState === 'failed') {
+      if (completed || destroyed) return;
+      const state = peerConn.iceConnectionState;
+
+      if (state === 'connected' || state === 'completed') {
+        clearDisconnectTimer();
+        return;
+      }
+
+      if (state === 'disconnected') {
+        if (!disconnectTimer) {
+          peerConn.restartIce?.();
+          void sendOffer(peerConn, peerId, true).catch(() => {});
+          disconnectTimer = setTimeout(() => {
+            if (!completed && !destroyed && peerConn.iceConnectionState === 'disconnected') {
+              clearTimeout(connectTimer);
+              onStatusChange('error', 'Connection lost after transient disconnect.');
+              onCloudFallbackRequested?.();
+            }
+          }, DISCONNECT_GRACE_MS);
+        }
+        return;
+      }
+
+      if (state === 'failed') {
         clearTimeout(connectTimer);
-        onStatusChange(
-          'error',
-          'ICE failed (NAT/firewall blocked direct P2P). Use Save to Cloud or configure TURN.'
-        );
+        clearDisconnectTimer();
+        onStatusChange('error', 'ICE failed (NAT/firewall blocked direct P2P).');
+        onCloudFallbackRequested?.();
       }
     };
 
-    const offer = await peerConn.createOffer();
-    await peerConn.setLocalDescription(offer);
-
-    const localSdp = peerConn.localDescription;
-    await channel.send({
-      type: 'broadcast',
-      event: 'sdp-offer',
-      payload: {
-        peerId,
-        sdp: localSdp ? { type: localSdp.type, sdp: localSdp.sdp } : offer,
-      },
-    });
+    await sendOffer(peerConn, peerId, false);
   };
 
   channel
@@ -340,6 +407,11 @@ export function createP2PSenderSession(params: {
       if (peerId) {
         onStatusChange('peer_detected');
         void handlePeerReady(peerId);
+      }
+    })
+    .on('broadcast', { event: 'request-cloud-fallback' }, () => {
+      if (!destroyed) {
+        onCloudFallbackRequested?.();
       }
     })
     .on('broadcast', { event: 'sdp-answer' }, async ({ payload }) => {
@@ -394,6 +466,7 @@ export function createP2PSenderSession(params: {
 
 export interface P2PReceiverChannel {
   isSenderOnline(): boolean;
+  requestCloudFallback(): Promise<void>;
   startDownload(params: {
     encryptionKey: CryptoKey;
     writer: DiskFileWriter;
@@ -423,6 +496,11 @@ export function createP2PReceiverChannel(params: {
   let switchedMode: TransferMode | null = null;
   let destroyed = false;
 
+  let onOfferHandler: ((sdp: RTCSessionDescriptionInit) => void) | null = null;
+  let onIceHandler: ((candidate: RTCIceCandidateInit) => void) | null = null;
+  let onModeSwitchedInternal: ((mode: TransferMode) => void) | null = null;
+  let onSenderLeftInternal: (() => void) | null = null;
+
   const checkPresence = () => {
     const state = channel.presenceState<{ role?: string }>();
     const online = Object.values(state)
@@ -431,12 +509,11 @@ export function createP2PReceiverChannel(params: {
     if (online !== senderOnline) {
       senderOnline = online;
       onSenderPresenceChange(online);
+      if (!online) {
+        onSenderLeftInternal?.();
+      }
     }
   };
-
-  let onOfferHandler: ((sdp: RTCSessionDescriptionInit) => void) | null = null;
-  let onIceHandler: ((candidate: RTCIceCandidateInit) => void) | null = null;
-  let onModeSwitchedInternal: ((mode: TransferMode) => void) | null = null;
 
   channel
     .on('presence', { event: 'sync' }, checkPresence)
@@ -473,6 +550,14 @@ export function createP2PReceiverChannel(params: {
       return senderOnline;
     },
 
+    async requestCloudFallback() {
+      await channel.send({
+        type: 'broadcast',
+        event: 'request-cloud-fallback',
+        payload: { peerId },
+      });
+    },
+
     startDownload({ encryptionKey, writer, onProgress, signal }) {
       return new Promise<void>((resolve, reject) => {
         if (switchedMode === 'cloud_ready') {
@@ -480,29 +565,40 @@ export function createP2PReceiverChannel(params: {
           return;
         }
 
-        const pc = new RTCPeerConnection({ iceServers: getIceServers() });
+        const pc = createPeerConnection();
         const pendingCandidates: RTCIceCandidateInit[] = [];
         let settled = false;
         let dataChannelOpened = false;
+        let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const clearDisconnectTimer = () => {
+          if (disconnectTimer) {
+            clearTimeout(disconnectTimer);
+            disconnectTimer = null;
+          }
+        };
 
         const connectTimeout = setTimeout(() => {
           if (!dataChannelOpened && !settled) {
             void writer.abort();
             finish(
               new P2PDisconnectedError(
-                'WebRTC connection timed out (NAT/firewall blocked direct P2P). Ask sender to click "Save to Cloud" or configure TURN.'
+                'Connection timed out (NAT/firewall blocked direct P2P).',
+                'timeout'
               )
             );
           }
-        }, 15_000);
+        }, CONNECT_TIMEOUT_MS);
 
         const finish = (err?: unknown) => {
           if (settled) return;
           settled = true;
           clearTimeout(connectTimeout);
+          clearDisconnectTimer();
           onOfferHandler = null;
           onIceHandler = null;
           onModeSwitchedInternal = null;
+          onSenderLeftInternal = null;
           pc.close();
           if (err) reject(err);
           else resolve();
@@ -526,6 +622,18 @@ export function createP2PReceiverChannel(params: {
           }
         };
 
+        onSenderLeftInternal = () => {
+          if (!settled) {
+            void writer.abort();
+            finish(
+              new P2PDisconnectedError(
+                'Sender disconnected — ask them to keep the tab open or re-upload via Cloud Fallback.',
+                'sender_offline'
+              )
+            );
+          }
+        };
+
         pc.onicecandidate = (event) => {
           if (event.candidate && !destroyed) {
             void channel.send({
@@ -540,19 +648,38 @@ export function createP2PReceiverChannel(params: {
           }
         };
 
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            void writer.abort();
-            finish(new P2PDisconnectedError('WebRTC peer connection lost.'));
-          }
-        };
-
         pc.oniceconnectionstatechange = () => {
-          if (pc.iceConnectionState === 'failed') {
+          if (settled) return;
+          const state = pc.iceConnectionState;
+
+          if (state === 'connected' || state === 'completed') {
+            clearDisconnectTimer();
+            return;
+          }
+
+          if (state === 'disconnected') {
+            if (!disconnectTimer) {
+              disconnectTimer = setTimeout(() => {
+                if (!settled && pc.iceConnectionState === 'disconnected') {
+                  void writer.abort();
+                  finish(
+                    new P2PDisconnectedError(
+                      'Peer connection dropped and ICE recovery timed out.',
+                      'disconnected'
+                    )
+                  );
+                }
+              }, DISCONNECT_GRACE_MS);
+            }
+            return;
+          }
+
+          if (state === 'failed') {
             void writer.abort();
             finish(
               new P2PDisconnectedError(
-                'ICE failed (NAT/firewall blocked direct P2P). Ask sender to click "Save to Cloud".'
+                'NAT/firewall blocked direct P2P connection.',
+                'nat_blocked'
               )
             );
           }
@@ -589,12 +716,14 @@ export function createP2PReceiverChannel(params: {
         pc.ondatachannel = (event) => {
           dataChannelOpened = true;
           clearTimeout(connectTimeout);
+          clearDisconnectTimer();
           const dc = event.channel;
           dc.binaryType = 'arraybuffer';
 
           let baseIv: Uint8Array<ArrayBuffer> | null = null;
           let totalSize = 0;
           let bytesReceived = 0;
+          const receivedChunks = new Set<number>();
           const startedAt = performance.now();
           let writeChain = Promise.resolve();
 
@@ -630,6 +759,12 @@ export function createP2PReceiverChannel(params: {
                   }
                   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
                   const chunkIndex = view.getUint32(0, false);
+
+                  if (receivedChunks.has(chunkIndex)) {
+                    return;
+                  }
+                  receivedChunks.add(chunkIndex);
+
                   const ciphertext = new Uint8Array(raw.subarray(4));
                   const plaintext = await decryptChunk(
                     encryptionKey,
@@ -656,7 +791,14 @@ export function createP2PReceiverChannel(params: {
           dc.onclose = () => {
             if (!settled) {
               void writer.abort();
-              finish(new P2PDisconnectedError('DataChannel closed unexpectedly.'));
+              finish(
+                new P2PDisconnectedError(
+                  senderOnline
+                    ? 'DataChannel closed unexpectedly before transfer finished.'
+                    : 'Sender disconnected — ask them to keep the tab open or re-upload via Cloud Fallback.',
+                  senderOnline ? 'disconnected' : 'sender_offline'
+                )
+              );
             }
           };
         };
@@ -674,6 +816,7 @@ export function createP2PReceiverChannel(params: {
       onOfferHandler = null;
       onIceHandler = null;
       onModeSwitchedInternal = null;
+      onSenderLeftInternal = null;
       await supabase.removeChannel(channel);
     },
   };

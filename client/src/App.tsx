@@ -12,21 +12,29 @@ function parseRoute(pathname: string): { route: 'send' } | { route: 'receive'; i
 }
 
 export function App() {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [locationKey, setLocationKey] = useState(
+    () => `${window.location.pathname}${window.location.hash}`
+  );
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () =>
+      setLocationKey(`${window.location.pathname}${window.location.hash}`);
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const navigate = (pathWithHash: string) => {
+    window.history.pushState({}, '', pathWithHash);
+    setLocationKey(`${window.location.pathname}${window.location.hash}`);
+  };
+
   const navigateHome = () => {
     if (window.location.pathname !== '/') {
-      window.history.pushState({}, '', '/');
-      setPathname('/');
+      navigate('/');
     }
   };
 
+  const pathname = locationKey.split('#')[0] || '/';
   const parsed = parseRoute(pathname);
 
   return (
@@ -35,9 +43,9 @@ export function App() {
       onNavigateHome={navigateHome}
     >
       {parsed.route === 'receive' ? (
-        <ReceiveView transferId={parsed.id} />
+        <ReceiveView key={locationKey} transferId={parsed.id} />
       ) : (
-        <SendView />
+        <SendView onNavigate={navigate} />
       )}
     </Layout>
   );

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Check,
   CloudUpload,
   Copy,
@@ -18,22 +19,30 @@ import {
   createTransferRecord,
   isSupabaseConfigured,
 } from '../lib/supabase';
+import { acquireWakeLock } from '../lib/wakeLock';
 import {
   createP2PSenderSession,
   type P2PSenderSession,
   type SenderConnectionStatus,
   type TransferProgress,
 } from '../lib/webrtc';
+import { bundleFilesToZip } from '../lib/zipBundle';
 
 type CloudState = 'idle' | 'uploading' | 'saved' | 'aborted' | 'error';
 
-export function SendView() {
+interface SendViewProps {
+  onNavigate?: (pathWithHash: string) => void;
+}
+
+export function SendView({ onNavigate }: SendViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const p2pSessionRef = useRef<P2PSenderSession | null>(null);
   const cloudAbortRef = useRef<AbortController | null>(null);
   const cloudStateRef = useRef<CloudState>('idle');
+  const wakeLockReleaseRef = useRef<(() => Promise<void>) | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
+  const [isBundling, setIsBundling] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [keyFingerprint, setKeyFingerprint] = useState<string>('');
@@ -52,12 +61,23 @@ export function SendView() {
   const [cloudProgress, setCloudProgress] = useState<TransferProgress | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
 
+  const [receiveInput, setReceiveInput] = useState('');
+  const [receiveError, setReceiveError] = useState<string | null>(null);
+
   const updateCloudState = (next: CloudState) => {
     cloudStateRef.current = next;
     setCloudState(next);
   };
 
+  const releaseWakeLock = useCallback(async () => {
+    if (wakeLockReleaseRef.current) {
+      await wakeLockReleaseRef.current();
+      wakeLockReleaseRef.current = null;
+    }
+  }, []);
+
   const teardownSession = useCallback(async () => {
+    await releaseWakeLock();
     if (cloudAbortRef.current) {
       cloudAbortRef.current.abort();
       cloudAbortRef.current = null;
@@ -66,7 +86,7 @@ export function SendView() {
       await p2pSessionRef.current.destroy();
       p2pSessionRef.current = null;
     }
-  }, []);
+  }, [releaseWakeLock]);
 
   useEffect(() => {
     return () => {
@@ -74,10 +94,58 @@ export function SendView() {
     };
   }, [teardownSession]);
 
-  const handleFileSelect = async (file: File) => {
+  const startCloudUpload = useCallback(
+    async (params: {
+      file: File;
+      transferId: string;
+      senderSecret: string;
+      encryptionKey: CryptoKey;
+    }) => {
+      if (params.file.size > MAX_CLOUD_BYTES) return;
+      if (cloudStateRef.current === 'uploading' || cloudStateRef.current === 'saved') {
+        return;
+      }
+
+      const controller = new AbortController();
+      cloudAbortRef.current = controller;
+      updateCloudState('uploading');
+      setCloudError(null);
+      setCloudProgress({
+        bytesTransferred: 0,
+        totalBytes: params.file.size,
+        speedBytesPerSec: 0,
+      });
+
+      try {
+        await uploadFileToCloud({
+          transferId: params.transferId,
+          senderSecret: params.senderSecret,
+          file: params.file,
+          encryptionKey: params.encryptionKey,
+          signal: controller.signal,
+          onProgress: (progress) => setCloudProgress(progress),
+          onCompleteBroadcast: async () => {
+            await p2pSessionRef.current?.broadcastModeSwitched('cloud_ready');
+          },
+        });
+        updateCloudState('saved');
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        updateCloudState('error');
+        setCloudError(err instanceof Error ? err.message : 'Cloud upload failed.');
+      }
+    },
+    []
+  );
+
+  const handleFilesSelect = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
     await teardownSession();
 
-    setSelectedFile(file);
     setShareUrl(null);
     setTransferId(null);
     setSenderSecret(null);
@@ -92,19 +160,37 @@ export function SendView() {
     setCloudError(null);
 
     if (!isSupabaseConfigured) {
+      setSelectedFile(files[0]);
       setInitError(
-        'Missing Supabase configuration. Copy .env.example to .env and set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
+        'Missing Supabase configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.'
       );
       return;
     }
+
+    let preparedFile: File;
+    try {
+      if (files.length > 1) {
+        setIsBundling(true);
+        preparedFile = await bundleFilesToZip(files);
+        setIsBundling(false);
+      } else {
+        preparedFile = files[0];
+      }
+    } catch (err) {
+      setIsBundling(false);
+      setInitError(err instanceof Error ? err.message : 'Failed to bundle files.');
+      return;
+    }
+
+    setSelectedFile(preparedFile);
 
     try {
       const key = await generateEncryptionKey();
       const keyBase64Url = await exportKeyToBase64Url(key);
       const { transferId: id, senderSecret: secret } = await createTransferRecord({
-        fileName: file.name,
-        fileSize: file.size,
-        mimeType: file.type,
+        fileName: preparedFile.name,
+        fileSize: preparedFile.size,
+        mimeType: preparedFile.type,
       });
 
       const url = `${window.location.origin}/d/${id}#k=${keyBase64Url}`;
@@ -117,21 +203,42 @@ export function SendView() {
 
       const session = createP2PSenderSession({
         transferId: id,
-        file,
+        file: preparedFile,
         encryptionKey: key,
         onStatusChange: (status, detail) => {
           setP2pStatus(status);
           setP2pDetail(detail);
+          if (status === 'transferring') {
+            void acquireWakeLock().then((release) => {
+              wakeLockReleaseRef.current = release;
+            });
+          } else if (status === 'completed' || status === 'error') {
+            void releaseWakeLock();
+          }
         },
         onProgress: (progress) => {
           setP2pProgress(progress);
         },
         onComplete: () => {
-          // If P2P finishes while a cloud upload is in progress, abort the R2 upload cleanly
+          void releaseWakeLock();
           if (cloudStateRef.current === 'uploading') {
             cloudAbortRef.current?.abort();
             updateCloudState('aborted');
             void abortCloudUpload({ transferId: id, senderSecret: secret }).catch(() => {});
+          }
+        },
+        onCloudFallbackRequested: () => {
+          if (
+            preparedFile.size <= MAX_CLOUD_BYTES &&
+            cloudStateRef.current === 'idle'
+          ) {
+            setP2pDetail('Direct P2P blocked — automatically uploading to Cloud Fallback...');
+            void startCloudUpload({
+              file: preparedFile,
+              transferId: id,
+              senderSecret: secret,
+              encryptionKey: key,
+            });
           }
         },
       });
@@ -151,34 +258,12 @@ export function SendView() {
 
   const handleSaveToCloud = async () => {
     if (!selectedFile || !transferId || !senderSecret || !encryptionKey) return;
-    if (selectedFile.size > MAX_CLOUD_BYTES) return;
-
-    const controller = new AbortController();
-    cloudAbortRef.current = controller;
-    updateCloudState('uploading');
-    setCloudError(null);
-    setCloudProgress({ bytesTransferred: 0, totalBytes: selectedFile.size, speedBytesPerSec: 0 });
-
-    try {
-      await uploadFileToCloud({
-        transferId,
-        senderSecret,
-        file: selectedFile,
-        encryptionKey,
-        signal: controller.signal,
-        onProgress: (progress) => setCloudProgress(progress),
-        onCompleteBroadcast: async () => {
-          await p2pSessionRef.current?.broadcastModeSwitched('cloud_ready');
-        },
-      });
-      updateCloudState('saved');
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-      updateCloudState('error');
-      setCloudError(err instanceof Error ? err.message : 'Cloud upload failed.');
-    }
+    await startCloudUpload({
+      file: selectedFile,
+      transferId,
+      senderSecret,
+      encryptionKey,
+    });
   };
 
   const handleReset = async () => {
@@ -198,6 +283,40 @@ export function SendView() {
     }
   };
 
+  const handleOpenReceive = (e: React.FormEvent) => {
+    e.preventDefault();
+    setReceiveError(null);
+    const raw = receiveInput.trim();
+    if (!raw) return;
+
+    let targetPath: string | null = null;
+    try {
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        const parsed = new URL(raw);
+        if (/^\/d\/[^/]+/.test(parsed.pathname)) {
+          targetPath = `${parsed.pathname}${parsed.hash}`;
+        }
+      } else if (raw.startsWith('/d/')) {
+        targetPath = raw;
+      } else if (/^[A-Za-z0-9_-]{6,}(#k=.+)?$/.test(raw)) {
+        targetPath = `/d/${raw}`;
+      }
+    } catch {
+      // fall through to error
+    }
+
+    if (!targetPath) {
+      setReceiveError('Paste a valid VoidShare link (/d/...) or transfer code.');
+      return;
+    }
+
+    if (onNavigate) {
+      onNavigate(targetPath);
+    } else {
+      window.location.href = targetPath;
+    }
+  };
+
   const cloudDisabledBySize = selectedFile ? selectedFile.size > MAX_CLOUD_BYTES : false;
 
   const p2pPct = p2pProgress
@@ -212,67 +331,104 @@ export function SendView() {
     : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="space-y-1.5">
         <h1 className="text-xl font-medium tracking-tight text-white">
           Direct encrypted transfer
         </h1>
-        <p className="text-sm text-[#A3A3A3]">
-          Stream any file size peer-to-peer with zero server storage. Encryption keys live
-          exclusively in the URL hash.
+        <p className="text-sm text-[#A3A3A3] leading-relaxed">
+          Stream peer-to-peer with zero server storage, or switch to temporary encrypted
+          cloud fallback up to {formatBytes(MAX_CLOUD_BYTES, 0)}.
         </p>
       </div>
 
       {!selectedFile ? (
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => fileInputRef.current?.click()}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              fileInputRef.current?.click();
-            }
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            const dropped = e.dataTransfer.files?.[0];
-            if (dropped) void handleFileSelect(dropped);
-          }}
-          className={`border border-dashed p-12 text-center cursor-pointer transition-colors ${
-            isDragging
-              ? 'border-white bg-[#171717]'
-              : 'border-[#262626] bg-[#0A0A0A] hover:border-[#525252] hover:bg-[#111111]'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleFileSelect(file);
+        <div className="space-y-4">
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label="Select or drop files to encrypt and share"
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
             }}
-          />
-          <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center border border-[#262626] bg-black">
-            <Upload className="h-5 w-5 text-white" />
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              if (e.dataTransfer.files?.length) {
+                void handleFilesSelect(e.dataTransfer.files);
+              }
+            }}
+            className={`border border-dashed p-10 sm:p-12 text-center cursor-pointer transition-colors focus:outline-none focus:border-white ${
+              isDragging
+                ? 'border-white bg-[#171717]'
+                : 'border-[#262626] bg-[#0A0A0A] hover:border-[#525252] hover:bg-[#111111]'
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void handleFilesSelect(e.target.files);
+                }
+              }}
+            />
+            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center border border-[#262626] bg-black">
+              <Upload className="h-5 w-5 text-white" />
+            </div>
+            <p className="text-sm font-medium text-white">
+              {isBundling
+                ? 'Bundling files into encrypted archive...'
+                : 'Drop files here, or click to select'}
+            </p>
+            <p className="mt-1.5 font-mono text-xs text-[#A3A3A3]">
+              UNLIMITED P2P STREAMING · CLOUD FALLBACK UP TO {formatBytes(MAX_CLOUD_BYTES, 0)}
+            </p>
           </div>
-          <p className="text-sm font-medium text-white">
-            Drop a file here, or click to select
-          </p>
-          <p className="mt-1.5 font-mono text-xs text-[#737373]">
-            UNLIMITED P2P STREAMING · CLOUD FALLBACK UP TO {formatBytes(MAX_CLOUD_BYTES, 0)}
-          </p>
+
+          <form
+            onSubmit={handleOpenReceive}
+            className="border border-[#262626] bg-[#0A0A0A] p-3 flex flex-col sm:flex-row sm:items-center gap-2.5"
+          >
+            <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3] shrink-0 px-1">
+              Receive
+            </span>
+            <input
+              type="text"
+              value={receiveInput}
+              onChange={(e) => {
+                setReceiveInput(e.target.value);
+                if (receiveError) setReceiveError(null);
+              }}
+              placeholder="Paste VoidShare link or transfer code..."
+              aria-label="Paste VoidShare link or transfer code"
+              className="flex-1 bg-black border border-[#262626] px-3 py-1.5 font-mono text-xs text-white placeholder:text-[#737373] focus:outline-none focus:border-white"
+            />
+            <button
+              type="submit"
+              className="px-3.5 py-1.5 border border-[#262626] bg-[#171717] hover:bg-white hover:text-black font-mono text-xs transition-colors inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              OPEN
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </form>
+          {receiveError && (
+            <p className="font-mono text-xs text-white px-1">{receiveError}</p>
+          )}
         </div>
       ) : (
         <div className="border border-[#262626] bg-[#0A0A0A] divide-y divide-[#262626]">
-          {/* File header */}
           <div className="p-5 flex items-start justify-between gap-4">
             <div className="flex items-start gap-3 min-w-0">
               <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center border border-[#262626] bg-black">
@@ -280,7 +436,7 @@ export function SendView() {
               </div>
               <div className="min-w-0">
                 <p className="text-sm font-medium text-white truncate">{selectedFile.name}</p>
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[#737373]">
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[#A3A3A3]">
                   <span>{formatBytes(selectedFile.size)}</span>
                   {keyFingerprint && <span>KEY #{keyFingerprint}</span>}
                   {transferId && <span>ID {shortHash(transferId, 6, 4)}</span>}
@@ -290,8 +446,9 @@ export function SendView() {
             <button
               type="button"
               onClick={() => void handleReset()}
-              className="p-1.5 text-[#737373] hover:text-white border border-transparent hover:border-[#262626] transition-colors"
+              className="p-1.5 text-[#A3A3A3] hover:text-white border border-transparent hover:border-[#262626] transition-colors"
               title="Cancel transfer"
+              aria-label="Cancel transfer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -304,14 +461,13 @@ export function SendView() {
             </div>
           )}
 
-          {/* Share link */}
           {shareUrl && (
             <div className="p-5 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-[#737373]">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[#A3A3A3]">
                   Shareable E2EE Link
                 </span>
-                <span className="font-mono text-[11px] text-[#737373]">
+                <span className="font-mono text-[11px] text-[#A3A3A3]">
                   #k= stays in browser
                 </span>
               </div>
@@ -321,7 +477,8 @@ export function SendView() {
                   readOnly
                   value={shareUrl}
                   onFocus={(e) => e.currentTarget.select()}
-                  className="flex-1 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white focus:outline-none focus:border-white"
+                  aria-label="Shareable E2EE link"
+                  className="flex-1 min-w-0 bg-black border border-[#262626] px-3 py-2 font-mono text-xs text-white focus:outline-none focus:border-white"
                 />
                 <button
                   type="button"
@@ -344,7 +501,6 @@ export function SendView() {
             </div>
           )}
 
-          {/* Live P2P Status & Progress */}
           {shareUrl && (
             <div className="p-5 space-y-3">
               <div className="flex items-center justify-between">
@@ -353,7 +509,7 @@ export function SendView() {
                     className={`h-3.5 w-3.5 ${
                       p2pStatus === 'transferring' || p2pStatus === 'completed'
                         ? 'text-white'
-                        : 'text-[#737373]'
+                        : 'text-[#A3A3A3]'
                     }`}
                   />
                   <span className="font-mono text-xs uppercase tracking-wider text-white">
@@ -362,7 +518,7 @@ export function SendView() {
                     {p2pStatus === 'connecting' && 'LIVE P2P // NEGOTIATING WEBRTC'}
                     {p2pStatus === 'transferring' && 'LIVE P2P // STREAMING'}
                     {p2pStatus === 'completed' && 'LIVE P2P // TRANSFER COMPLETE'}
-                    {p2pStatus === 'error' && 'LIVE P2P // ERROR'}
+                    {p2pStatus === 'error' && 'LIVE P2P // DISCONNECTED'}
                   </span>
                 </div>
                 {p2pProgress && (
@@ -405,7 +561,6 @@ export function SendView() {
             </div>
           )}
 
-          {/* Cloud Fallback Section */}
           {shareUrl && p2pStatus !== 'completed' && (
             <div className="p-5 bg-[#0A0A0A] space-y-3">
               {cloudState === 'idle' && (
@@ -415,10 +570,10 @@ export function SendView() {
                       <Laptop className="h-3.5 w-3.5 text-[#A3A3A3]" />
                       Need to close your laptop?
                     </div>
-                    <p className="text-xs text-[#737373]">
+                    <p className="text-xs text-[#A3A3A3]">
                       {cloudDisabledBySize
                         ? `Disabled: file exceeds ${formatBytes(MAX_CLOUD_BYTES, 0)} cloud limit.`
-                        : 'Encrypt & buffer to R2 cloud storage. Auto-deletes after download.'}
+                        : 'Encrypt & store temporarily in cloud. Auto-deletes after download.'}
                     </p>
                   </div>
                   <button
@@ -441,7 +596,7 @@ export function SendView() {
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-xs uppercase tracking-wider text-white">
-                      CLOUD FALLBACK // ENCRYPTING & UPLOADING TO R2
+                      CLOUD FALLBACK // ENCRYPTING & UPLOADING
                     </span>
                     <span className="font-mono text-xs text-white">
                       {cloudPct.toFixed(1)}%
@@ -470,8 +625,8 @@ export function SendView() {
                     <p className="text-xs font-medium text-white">
                       Saved to Cloud. Safe to close your laptop. Auto-deletes after download.
                     </p>
-                    <p className="font-mono text-[11px] text-[#737373]">
-                      Receiver will automatically stream & decrypt from R2 using the same link.
+                    <p className="font-mono text-[11px] text-[#A3A3A3]">
+                      Receiver will automatically stream & decrypt using the same link.
                     </p>
                   </div>
                 </div>
